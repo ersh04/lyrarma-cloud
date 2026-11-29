@@ -5,7 +5,7 @@ const vm = require("node:vm");
 const { test } = require("node:test");
 
 const source = fs.readFileSync(path.join(__dirname, "../static/dashboard.js"), "utf8")
-  .replace("  initialize();", "  globalThis.hooks = { updateStorageUsage, bindUploadForm };");
+  .replace("  initialize();", "  globalThis.hooks = { updateStorageUsage, bindUploadForm, bindFileSelection, updateFileSelection };");
 const translations = JSON.parse(fs.readFileSync(path.join(__dirname, "../static/translations.json"), "utf8"));
 
 function setup(language = "en") {
@@ -16,6 +16,7 @@ function setup(language = "en") {
         dataset: {}, style: {}, attributes: {}, handlers: {}, hidden: false,
         classList: { add() {}, remove() {} },
         addEventListener(event, handler) { this.handlers[event] = handler; },
+        dispatchEvent(event) { this.handlers[event.type]?.(event); },
         setAttribute(name, value) { this.attributes[name] = value; },
       });
     }
@@ -28,10 +29,20 @@ function setup(language = "en") {
     storageOf: t.storage_of, fileTooLargeDetail: t.file_too_large_detail,
     uploadProgress: t.upload_progress, uploadComplete: t.upload_complete,
     uploadRejectedNoLimit: t.upload_rejected_no_limit,
+    storageUploadUnavailable: t.storage_upload_unavailable,
+    storageUploadTimeout: t.storage_upload_timeout,
+    storageUploadRejected: t.storage_upload_rejected,
   });
   let uploads = 0;
   const context = {
-    Intl, URL, document: {
+    Intl, URL, Error, Event,
+    DataTransfer: class {
+      constructor() {
+        this.files = [];
+        this.items = { add: (file) => this.files.push(file) };
+      }
+    },
+    LyrarmaUploads: { async upload(file, folder, progress) { uploads++; progress(1); } }, document: {
       documentElement: { lang: language },
       querySelector: () => root,
       getElementById: element,
@@ -98,3 +109,63 @@ test("upload validation honors unlimited and refreshed finite limits", async () 
     }
   }
 });
+
+test("file selection supports select all, clearing, and canceled deletion", async () => {
+  const { context, element, root } = setup();
+  root.dataset.selectedFiles = "Selected: {count}";
+  const inputs = Array.from({ length: 3 }, () => ({
+    checked: false, disabled: false, handlers: {},
+    addEventListener(event, handler) { this.handlers[event] = handler; },
+    closest() { return { classList: { toggle() {} } }; },
+  }));
+  context.document.querySelectorAll = (selector) => selector === ".file-selection-checkbox" ? inputs : [];
+  context.hooks.bindFileSelection();
+  assert.equal(element("deleteSelectedFiles").hidden, true);
+  inputs[0].checked = true;
+  inputs[0].handlers.change();
+  assert.equal(element("selectAllFiles").indeterminate, true);
+  assert.equal(element("selectedFileCount").textContent, "Selected: 1");
+  assert.equal(element("deleteSelectedFiles").hidden, false);
+  element("selectAllFiles").checked = true;
+  element("selectAllFiles").handlers.change();
+  assert.ok(inputs.every((input) => input.checked));
+  assert.equal(element("selectAllFiles").indeterminate, false);
+  element("clearFileSelection").handlers.click();
+  assert.ok(inputs.every((input) => !input.checked));
+  assert.equal(element("selectAllFiles").checked, false);
+  assert.equal(element("deleteSelectedFiles").hidden, true);
+  inputs[0].checked = true;
+  inputs[0].handlers.change();
+  context.window.confirm = () => false;
+  let requests = 0;
+  context.fetch = async () => { requests++; throw new Error("unexpected deletion"); };
+  await element("deleteSelectedFiles").handlers.click();
+  assert.equal(requests, 0);
+  assert.equal(inputs[0].checked, true);
+});
+
+for (const language of ["ru", "en"]) {
+  for (const [code, key] of [
+    ["storage_network", "storage_upload_unavailable"],
+    ["storage_timeout", "storage_upload_timeout"],
+    ["storage_http", "storage_upload_rejected"],
+  ]) {
+    test(`upload UI identifies ${code}: ${language}`, async () => {
+      const { context, element } = setup(language);
+      const file = { name: "file.txt", size: 1024 };
+      element("fileInput").files = [file];
+      context.fetch = async () => { throw new Error("offline"); };
+      context.LyrarmaUploads.upload = async () => {
+        const error = new Error("network");
+        error.code = code;
+        error.status = 403;
+        throw error;
+      };
+      context.hooks.bindUploadForm();
+      await element("uploadForm").handlers.submit({ preventDefault() {} });
+      assert.equal(element("progressLabel").textContent, translations[language][key].replace("{status}", "403"));
+      assert.equal(element("fileInput").files[0], file);
+      assert.equal(element("uploadBtn").disabled, false);
+    });
+  }
+}

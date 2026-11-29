@@ -27,13 +27,7 @@ const (
 	selectLegacyCloudUserLinksSQL = `SELECT id, username FROM users WHERE username IS NOT NULL AND BTRIM(username) <> ''`
 	selectLegacyCloudPlansSQL     = `SELECT id, plan FROM users WHERE plan IS NOT NULL AND BTRIM(plan) <> ''`
 	selectCloudUserIDsSQL         = `SELECT id FROM users`
-	dropLegacyCloudUserColumnsSQL = `
-		ALTER TABLE users
-		DROP COLUMN IF EXISTS username,
-		DROP COLUMN IF EXISTS password_hash,
-		DROP COLUMN IF EXISTS plan
-	`
-	mergeAuthUserPlanSQL = `
+	mergeAuthUserPlanSQL          = `
 		UPDATE users
 		SET plan = CASE
 			WHEN plan IS NULL OR cardinality(plan) = 0 THEN ARRAY[$2]::text[]
@@ -56,10 +50,22 @@ type userPlan struct {
 
 // ReconcileUserProfiles makes ID the only value shared by the authentication and cloud user tables
 func ReconcileUserProfiles(ctx context.Context, cloudStore *SQLStore, userStore *UserStore) error {
-	legacyLinks, hasLegacyIdentity, err := cloudStore.legacyUserLinks(ctx)
-	if err != nil {
-		return err
+
+	const marker = "legacy-user-links-preserved-v1"
+	var migrated bool
+	if err := cloudStore.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)`, marker).Scan(&migrated); err != nil {
+		return fmt.Errorf("read legacy profile migration marker: %w", err)
 	}
+	var legacyLinks []userLink
+	var hasLegacyIdentity bool
+	var err error
+	if !migrated {
+		legacyLinks, hasLegacyIdentity, err = cloudStore.legacyUserLinks(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
 	for _, link := range legacyLinks {
 		found, err := userStore.setUserID(ctx, link.username, link.id)
 		if err != nil {
@@ -77,10 +83,15 @@ func ReconcileUserProfiles(ctx context.Context, cloudStore *SQLStore, userStore 
 		return err
 	}
 
-	legacyPlans, hasLegacyPlan, err := cloudStore.legacyUserPlans(ctx)
-	if err != nil {
-		return err
+	var legacyPlans []userPlan
+	var hasLegacyPlan bool
+	if !migrated {
+		legacyPlans, hasLegacyPlan, err = cloudStore.legacyUserPlans(ctx)
+		if err != nil {
+			return err
+		}
 	}
+
 	for _, assignment := range legacyPlans {
 		if err := userStore.validateAssignedPlans([]string{assignment.plan}); err != nil {
 			return fmt.Errorf("validate cloud plan for user %q: %w", assignment.id, err)
@@ -125,9 +136,10 @@ func ReconcileUserProfiles(ctx context.Context, cloudStore *SQLStore, userStore 
 		return err
 	}
 
-	if hasLegacyIdentity || hasLegacyPlan {
-		if _, err := cloudStore.db.Exec(ctx, dropLegacyCloudUserColumnsSQL); err != nil {
-			return fmt.Errorf("remove legacy cloud user columns: %w", err)
+	// Retain legacy values for operator review, but never reapply stale names or plans.
+	if !migrated {
+		if _, err := cloudStore.db.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES($1) ON CONFLICT DO NOTHING`, marker); err != nil {
+			return fmt.Errorf("record legacy profile reconciliation: %w", err)
 		}
 	}
 	return nil

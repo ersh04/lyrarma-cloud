@@ -22,3 +22,10 @@ go.work
 .env
 /web/templates/legal/
 __pycache__/
+
+/bin/
+/.run/
+/log
+
+# Tools
+tools/

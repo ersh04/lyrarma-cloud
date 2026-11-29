@@ -3,6 +3,9 @@
   let fileTooltipRow = null;
   let storageUsageUpdating = false;
   let storageSessionExpired = false;
+  let openFileMenu = null;
+  let fileMenuVersion = 0;
+  let deletingSelectedFiles = false;
 
   function getElement(id) {
     return document.getElementById(id);
@@ -287,6 +290,7 @@
         const currentFolderId = input.dataset.currentFolderId || "root";
 
         if (fileId) {
+          const fileRow = document.querySelector(`.file-table__row[data-file-id="${CSS.escape(fileId)}"]`);
           input.disabled = true;
           const nextState = input.checked;
           togglePermission(fileId, nextState, folderId)
@@ -299,13 +303,17 @@
               if (shareButton) {
                 shareButton.dataset.isPublic = String(nextState);
               }
+              const accessLabel = fileRow?.querySelector(".file-access-label");
+              if (accessLabel) {
+                accessLabel.textContent = translate(nextState ? "public" : "private");
+              }
             })
             .catch(() => {
               input.checked = !nextState;
               alert(translate("errorFilePermissionRetry"));
             })
             .finally(() => {
-              input.disabled = false;
+              input.disabled = fileRow?.dataset.fileStatus !== "approved";
             });
           return;
         }
@@ -345,6 +353,7 @@
         if (button.disabled) {
           return;
         }
+        closeFileMenu();
         const isPublic = button.dataset.isPublic === "true";
         if (!isPublic) {
           alert(translate("shareMakePublicFirst"));
@@ -367,8 +376,9 @@
     document.querySelectorAll('form.inline-form[action^="/delete/"]').forEach((deleteForm) => {
       deleteForm.addEventListener("submit", async (event) => {
         event.preventDefault();
-
-        const action = deleteForm.getAttribute("action") || "";
+        if (deletingSelectedFiles) {
+          return;
+        }
         const row = deleteForm.closest("tr");
         const fileNameEl = row?.querySelector(".file-table__name-text");
         const fileName = fileNameEl?.textContent?.trim() || translate("fileFallback");
@@ -378,64 +388,235 @@
           return;
         }
 
+        deletingSelectedFiles = true;
+        closeFileMenu();
+        updateFileSelection();
         const submitButton = deleteForm.querySelector('button[type="submit"]');
         if (submitButton) {
           submitButton.disabled = true;
+          submitButton.dataset.deleting = "true";
         }
 
         try {
-          const response = await fetch(action, {
-            method: "POST",
-            headers: {
-              "X-Requested-With": "XMLHttpRequest",
-            },
-            redirect: "follow",
-          });
-
-          if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
-          }
-
-          if (row) {
-            if (fileTooltipRow === row) {
-              hideFileTooltip();
-            }
-            row.remove();
-          }
+          await deleteFileRow(row);
           refreshStorageUsage();
-
-          const tableBody = document.querySelector(".file-table tbody");
-          const hasRows = Boolean(tableBody && tableBody.querySelector("tr"));
-          if (!hasRows) {
-            const tableCard = document.querySelector(".card--table");
-            if (tableCard) {
-              tableCard.remove();
-            }
-
-            const workspaceContent = document.querySelector(".file-manager__content");
-            const emptyStateExists = Boolean(document.querySelector(".empty-state.card"));
-            if (workspaceContent && !emptyStateExists) {
-              const emptyState = document.createElement("div");
-              emptyState.className = "empty-state card";
-              const emptyText = translate("emptyFilesText");
-              const emptyHint = translate("emptyFilesHint");
-
-              emptyState.innerHTML = `
-                <div class="empty-state__icon">📭</div>
-                <p class="empty-state__text">${emptyText}</p>
-                <p class="empty-state__hint">${emptyHint}</p>
-              `;
-              workspaceContent.appendChild(emptyState);
-            }
-          }
         } catch (error) {
           if (submitButton) {
             submitButton.disabled = false;
+            delete submitButton.dataset.deleting;
           }
           alert(translate("errorDeleteFileRetry"));
+        } finally {
+          deletingSelectedFiles = false;
+          updateFileSelection();
         }
       });
     });
+  }
+
+  function closeFileMenu(restoreFocus = false) {
+    fileMenuVersion++;
+    if (!openFileMenu) {
+      return;
+    }
+    const { panel, button, parent, nextSibling } = openFileMenu;
+    panel.hidden = true;
+    parent.insertBefore(panel, nextSibling);
+    button.setAttribute("aria-expanded", "false");
+    openFileMenu = null;
+    if (restoreFocus && button.isConnected && !button.disabled) {
+      button.focus({ preventScroll: true });
+    }
+  }
+
+  function bindFileMenus() {
+    document.querySelectorAll(".file-table__more-btn").forEach((button) => {
+      button.addEventListener("click", () => {
+        if (button.disabled) {
+          return;
+        }
+        const panel = getElement(button.getAttribute("aria-controls"));
+        const wasOpen = openFileMenu?.button === button;
+        closeFileMenu();
+        if (!panel || wasOpen) {
+          return;
+        }
+        const version = fileMenuVersion;
+        window.requestAnimationFrame(() => {
+          if (version !== fileMenuVersion || !button.isConnected || button.disabled) {
+            return;
+          }
+          hideFileTooltip();
+          const parent = panel.parentNode;
+          const nextSibling = panel.nextSibling;
+          document.body.appendChild(panel);
+          panel.hidden = false;
+          button.setAttribute("aria-expanded", "true");
+          openFileMenu = { button, panel, parent, nextSibling };
+          const anchor = button.getBoundingClientRect();
+          const bounds = panel.getBoundingClientRect();
+          const below = anchor.bottom + 6;
+          const top = below + bounds.height > window.innerHeight - 8 ? anchor.top - bounds.height - 6 : below;
+          panel.style.left = `${Math.max(8, Math.min(anchor.right - bounds.width, window.innerWidth - bounds.width - 8))}px`;
+          panel.style.top = `${Math.max(8, Math.min(top, window.innerHeight - bounds.height - 8))}px`;
+          panel.querySelector('a[href], button:not(:disabled), input:not(:disabled)')?.focus({ preventScroll: true });
+        });
+      });
+    });
+    document.addEventListener("click", (event) => {
+      if (openFileMenu && !openFileMenu.panel.contains(event.target) && !openFileMenu.button.contains(event.target)) {
+        closeFileMenu();
+      }
+    });
+    document.addEventListener("focusin", (event) => {
+      if (openFileMenu && !openFileMenu.panel.contains(event.target) && event.target !== openFileMenu.button) {
+        closeFileMenu();
+      }
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && openFileMenu) {
+        event.preventDefault();
+        closeFileMenu(true);
+      }
+      if (event.key === "Tab" && openFileMenu) {
+        const controls = Array.from(openFileMenu.panel.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled)'));
+        if (event.shiftKey && event.target === controls[0]) {
+          event.preventDefault();
+          closeFileMenu(true);
+        } else if (!event.shiftKey && event.target === controls[controls.length - 1]) {
+          event.preventDefault();
+          const deleteButton = openFileMenu.parent.querySelector(".file-table__delete-btn");
+          closeFileMenu();
+          deleteButton?.focus();
+        }
+      }
+    });
+    document.querySelectorAll(".file-table__download-btn").forEach((link) => link.addEventListener("click", () => closeFileMenu()));
+    window.addEventListener("resize", () => closeFileMenu());
+    window.addEventListener("scroll", (event) => {
+      if (openFileMenu && event.target !== openFileMenu.panel) {
+        closeFileMenu();
+      }
+    }, true);
+  }
+
+  function fileSelectionInputs() {
+    return Array.from(document.querySelectorAll(".file-selection-checkbox"));
+  }
+
+  function updateFileSelection() {
+    const inputs = fileSelectionInputs();
+    const selected = inputs.filter((input) => input.checked);
+    const selectAll = getElement("selectAllFiles");
+    if (!selectAll) {
+      return;
+    }
+    selectAll.checked = inputs.length > 0 && selected.length === inputs.length;
+    selectAll.indeterminate = selected.length > 0 && selected.length < inputs.length;
+    selectAll.disabled = deletingSelectedFiles || inputs.length === 0;
+    getElement("selectedFileCount").textContent = selected.length ? translate("selectedFiles", { count: selected.length }) : "";
+    ["clearFileSelection", "deleteSelectedFiles"].forEach((id) => {
+      const button = getElement(id);
+      button.hidden = selected.length === 0;
+      button.disabled = deletingSelectedFiles;
+    });
+    inputs.forEach((input) => {
+      input.disabled = deletingSelectedFiles;
+      input.closest(".file-table__row").classList.toggle("file-table__row--selected", input.checked);
+    });
+    document.querySelectorAll(".file-table__delete-btn").forEach((button) => {
+      button.disabled = deletingSelectedFiles || button.dataset.deleting === "true";
+    });
+  }
+
+  async function deleteFileRow(row) {
+    const form = row.querySelector('form[action^="/delete/"]');
+    const response = await fetch(form.action, {
+      method: "POST",
+      headers: { "X-Requested-With": "XMLHttpRequest" },
+      redirect: "follow",
+    });
+    if (response.status === 401 || (response.redirected && new URL(response.url).pathname === "/login")) {
+      window.location.href = "/login?expired=1";
+      throw new Error("unauthorized");
+    }
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    if (openFileMenu?.button.closest(".file-table__row") === row) {
+      closeFileMenu();
+    }
+    if (fileTooltipRow === row) {
+      hideFileTooltip();
+    }
+    row.remove();
+    updateFileSelection();
+    if (!document.querySelector(".file-table__row")) {
+      document.querySelector(".card--table")?.remove();
+      document.querySelector(".file-selection-toolbar")?.remove();
+      const workspace = document.querySelector(".file-manager__content");
+      if (workspace && !document.querySelector(".empty-state.card")) {
+        const emptyState = document.createElement("div");
+        emptyState.className = "empty-state card";
+        const icon = document.createElement("div");
+        icon.className = "empty-state__icon";
+        icon.textContent = "📭";
+        const text = document.createElement("p");
+        text.className = "empty-state__text";
+        text.textContent = translate("emptyFilesText");
+        const hint = document.createElement("p");
+        hint.className = "empty-state__hint";
+        hint.textContent = translate("emptyFilesHint");
+        emptyState.append(icon, text, hint);
+        workspace.appendChild(emptyState);
+      }
+    }
+  }
+
+  function bindFileSelection() {
+    const selectAll = getElement("selectAllFiles");
+    if (!selectAll) {
+      return;
+    }
+    fileSelectionInputs().forEach((input) => input.addEventListener("change", updateFileSelection));
+    selectAll.addEventListener("change", () => {
+      fileSelectionInputs().forEach((input) => { input.checked = selectAll.checked; });
+      updateFileSelection();
+    });
+    getElement("clearFileSelection").addEventListener("click", () => {
+      fileSelectionInputs().forEach((input) => { input.checked = false; });
+      updateFileSelection();
+    });
+    getElement("deleteSelectedFiles").addEventListener("click", async () => {
+      const selected = fileSelectionInputs().filter((input) => input.checked).map((input) => input.closest(".file-table__row"));
+      if (deletingSelectedFiles || !selected.length || !window.confirm(translate("confirmDeleteSelectedFiles", { count: selected.length }))) {
+        return;
+      }
+      deletingSelectedFiles = true;
+      closeFileMenu();
+      updateFileSelection();
+      let failed = false;
+      try {
+        for (const row of selected) {
+          try {
+            await deleteFileRow(row);
+          } catch (error) {
+            failed = true;
+            if (error.message === "unauthorized") {
+              break;
+            }
+          }
+        }
+      } finally {
+        deletingSelectedFiles = false;
+        updateFileSelection();
+        refreshStorageUsage();
+      }
+      if (failed) {
+        alert(translate("errorDeleteSelectedFiles"));
+      }
+    });
+    updateFileSelection();
   }
 
   function bindUploadForm() {
@@ -526,51 +707,13 @@
         progressLbl.textContent = translate("uploadProgress", { progress: pct, name: fileName });
       };
 
-      const uploadFile = (selectedFile, fileIndex) => new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-
-        xhr.upload.addEventListener("progress", (ev) => {
-          if (ev.lengthComputable) {
-            uploadedRatios[fileIndex] = ev.total > 0 ? Math.min(1, ev.loaded / ev.total) : 0;
-            updateProgress(selectedFile.name);
-          }
+      const uploadFile = async (selectedFile, fileIndex) => {
+        await globalThis.LyrarmaUploads.upload(selectedFile, uploadFolderId.value || "root", (ratio) => {
+          uploadedRatios[fileIndex] = ratio;
+          updateProgress(selectedFile.name);
         });
-
-        xhr.addEventListener("load", () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            uploadedRatios[fileIndex] = 1;
-            completedFiles[fileIndex] = true;
-            updateProgress(selectedFile.name);
-            resolve();
-            return;
-          }
-
-          if (xhr.status === 401) {
-            reject(new Error("unauthorized"));
-            return;
-          }
-
-          if (xhr.status === 413) {
-            reject(new Error(`limit:${selectedFile.name}`));
-            return;
-          }
-
-          reject(new Error(`http:${xhr.status}`));
-        });
-
-        xhr.addEventListener("error", () => {
-          reject(new Error("network"));
-        });
-
-        const uploadUrl = `/upload?folder_id=${encodeURIComponent(uploadFolderId.value || "root")}`;
-        const formData = new FormData();
-        formData.set("file", selectedFile, selectedFile.name);
-
-        xhr.open("POST", uploadUrl);
-        xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
-        xhr.setRequestHeader("Accept", "application/json");
-        xhr.send(formData);
-      });
+        completedFiles[fileIndex] = true;
+      };
 
       const uploadBatch = async () => {
         let nextIndex = 0;
@@ -599,7 +742,7 @@
           }
         };
 
-        const workerCount = Math.min(3, selectedFiles.length);
+        const workerCount = Math.min(1, selectedFiles.length);
         await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
         if (firstError) {
@@ -638,6 +781,12 @@
         if (errorMessage.startsWith("limit:")) {
           const fileName = errorMessage.slice("limit:".length);
           progressLbl.textContent = translate(maxUploadMb === -1 ? "uploadRejectedNoLimit" : "uploadRejected", { name: fileName, limit: maxUploadMb });
+        } else if (error?.code === "storage_http") {
+          progressLbl.textContent = translate("storageUploadRejected", { status: error.status });
+        } else if (error?.code === "storage_timeout") {
+          progressLbl.textContent = translate("storageUploadTimeout");
+        } else if (error?.code === "storage_network" || error?.code === "storage_aborted") {
+          progressLbl.textContent = translate("storageUploadUnavailable");
         } else if (errorMessage === "network") {
           progressLbl.textContent = translate("networkError");
         } else {
@@ -675,7 +824,7 @@
 
   function bindFileTooltips() {
     const tooltipRow = (target) => {
-      if (!(target instanceof Element) || target.closest('form[action^="/delete/"]')) {
+      if (!(target instanceof Element) || target.closest('form[action^="/delete/"], .file-selection-label')) {
         return null;
       }
       return target.closest(".file-table__row--unavailable");
@@ -731,12 +880,23 @@
 
     const nameCell = row.querySelector(".file-table__name");
     const typeLabel = row.querySelector(".file-table__type code");
-    const permissionSwitch = row.querySelector(".permission-switch");
-    row.querySelector(".permission-switch__input").disabled = !approved;
-    const shareButton = row.querySelector(".file-table__share-btn");
+    const menuButton = row.querySelector(".file-table__more-btn");
+    const menu = getElement(menuButton.getAttribute("aria-controls"));
+    const permissionSwitch = menu.querySelector(".permission-switch");
+    menuButton.disabled = !approved;
+    if (approved) {
+      menuButton.title = translate("moreFileActions");
+    } else {
+      menuButton.removeAttribute("title");
+      if (openFileMenu?.button === menuButton) {
+        closeFileMenu();
+      }
+    }
+    menu.querySelector(".permission-switch__input").disabled = !approved;
+    const shareButton = menu.querySelector(".file-table__share-btn");
     shareButton.disabled = !approved;
 
-    const downloadButton = row.querySelector(".file-table__download-btn");
+    const downloadButton = menu.querySelector(".file-table__download-btn");
     if (approved) {
       nameCell.title = row.querySelector(".file-table__name-text").textContent;
       typeLabel.title = typeLabel.textContent;
@@ -778,6 +938,7 @@
         if (!document.hidden) {
           const url = new URL("/files/status", window.location.origin);
           url.searchParams.set("folder_id", dashboardRoot.dataset.currentFolderId || "root");
+          url.searchParams.set("offset", new URL(window.location.href).searchParams.get("offset") || "0");
           const response = await fetch(url, { cache: "no-store" });
           if (response.redirected || response.status === 401) {
             sessionExpired = true;
@@ -815,6 +976,8 @@
     bindFolderItems();
     bindPermissionSwitches();
     bindShareButtons();
+    bindFileMenus();
+    bindFileSelection();
     bindFileDeleteForms();
     bindFileTooltips();
     bindUploadForm();

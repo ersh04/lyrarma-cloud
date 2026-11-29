@@ -92,7 +92,8 @@ func (h *Handler) setLanguage(c fiber.Ctx) error {
 		SameSite: fiber.CookieSameSiteLaxMode,
 		Secure:   h.config.CookieSecure,
 	}
-	if strings.HasSuffix(strings.ToLower(c.Hostname()), "lyrarma.com") {
+	hostname := strings.ToLower(c.Hostname())
+	if hostname == "lyrarma.com" || strings.HasSuffix(hostname, ".lyrarma.com") {
 		cookie.Domain = ".lyrarma.com"
 	}
 	c.Cookie(cookie)

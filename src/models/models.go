@@ -2,7 +2,9 @@
 // users, files, and standard HTTP responses
 package models
 
-import "time"
+import (
+	"time"
+)
 
 // ─────────────────────────────────────────────
 //  region User
@@ -120,6 +122,9 @@ type FileEntry struct {
 
 // FileListResponse is returned when listing a user's files
 type FileListResponse struct {
+	// Limit bounds each response; Offset identifies its position.
+	Limit  int `json:"limit"`
+	Offset int `json:"offset"`
 	// Files contains file metadata without file content
 	Files []FileEntry `json:"files"`
 

@@ -1,18 +1,21 @@
 package handlers
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"net/mail"
 	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/client"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 
@@ -78,7 +81,7 @@ func NewAuthHandler(
 // Register creates a pending registration for a new user, requiring confirmation via a registration key
 func (h *AuthHandler) Register(c fiber.Ctx) {
 	var request models.RegisterRequest
-	if err := json.NewDecoder(c.Request().BodyStream()).Decode(&request); err != nil {
+	if err := decodeUploadJSON(c, &request); err != nil {
 		httpresponse.WriteError(c, fiber.StatusBadRequest, "invalid_body", "invalid JSON")
 		return
 	}
@@ -94,21 +97,21 @@ func (h *AuthHandler) Register(c fiber.Ctx) {
 	}
 	request.Username = strings.TrimSpace(request.Username)
 	request.Email = strings.ToLower(strings.TrimSpace(request.Email))
-	if len(request.Username) < 3 {
+	if len(request.Username) < 3 || len(request.Username) > 128 {
 		httpresponse.WriteError(
 			c,
 			fiber.StatusBadRequest,
 			"validation_error",
-			"username must be at least 3 characters long",
+			"username must contain between 3 and 128 bytes",
 		)
 		return
 	}
-	if len(request.Password) < 8 {
+	if len(request.Password) < 8 || len(request.Password) > 72 {
 		httpresponse.WriteError(
 			c,
 			fiber.StatusBadRequest,
 			"validation_error",
-			"password must be at least 8 characters long",
+			"password must contain between 8 and 72 bytes",
 		)
 		return
 	}
@@ -141,7 +144,7 @@ func (h *AuthHandler) Register(c fiber.Ctx) {
 		Plan: []string{h.defaultPlan}, ConfirmationKey: key,
 		CreatedAt: now, ExpiresAt: now.Add(registrationRequestTTL),
 	}
-	if err := h.userStore.CreatePendingRegistration(pending); err != nil {
+	if err := h.createPendingRegistration(c.Context(), pending); err != nil {
 		if errors.Is(err, storage.ErrUserAlreadyExists) {
 			httpresponse.WriteError(
 				c,
@@ -165,55 +168,58 @@ func (h *AuthHandler) Register(c fiber.Ctx) {
 		return
 	}
 
-	h.SendRegistrationKey(c, pending.Email, pending.ConfirmationKey)
+	if h.postControllerURL != "" {
+		if err := h.sendRegistrationEmail(c.Context(), pending.Email, pending.ConfirmationKey, c.Get("Accept-Language")); err != nil {
+			h.logger.Error("registration email delivery failed", "error_type", "delivery_error")
+			httpresponse.WriteError(c, 502, "email_delivery_failed", "registration saved; confirmation email could not be delivered")
+			return
+		}
+	}
 	h.logger.Info("registration request created", "username", pending.Username)
 	httpresponse.WriteJSON(c, fiber.StatusCreated, models.SuccessResponse{Message: "registration pending confirmation"})
 }
 
-func (h *AuthHandler) SendRegistrationKey(c fiber.Ctx, email string, confirmationKey string) {
-	payload, err := registrationEmailPayload(email, confirmationKey, h.registrationConfirmationURL, c.Get(fiber.HeaderAcceptLanguage))
+// SendRegistrationKey sends one email response without exposing transport credentials.
+func (h *AuthHandler) SendRegistrationKey(c fiber.Ctx, email, confirmationKey string) {
+	if err := h.sendRegistrationEmail(c.Context(), email, confirmationKey, c.Get("Accept-Language")); err != nil {
+		httpresponse.WriteError(c, 500, "email_delivery_failed", "unable to send registration email")
+		return
+	}
+	httpresponse.WriteJSON(c, 200, models.SuccessResponse{Message: "confirmation email sent"})
+}
+
+func (h *AuthHandler) sendRegistrationEmail(ctx context.Context, email, key, language string) error {
+	payload, err := registrationEmailPayload(email, key, h.registrationConfirmationURL, language)
 	if err != nil {
-		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "Unable to prepare registration email")
-		return
+		return err
 	}
-	httpRemoteClient := client.New().
-		SetBaseURL(h.postControllerURL).
-		SetTimeout(15 * time.Second)
-
-	var targetResp string = ""
-
-	// Send the email with a localized subject and body
-	resp, err := httpRemoteClient.R().
-		SetHeader("authorization", "Bearer "+h.postControllerToken).
-		SetJSON(payload).
-		Post("/send-email")
-
+	data, err := json.Marshal(payload)
 	if err != nil {
-		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "Unable to send request to external server: "+err.Error())
-		return
+		return err
 	}
-	defer resp.Close()
-
-	if resp.StatusCode() != fiber.StatusOK {
-		httpresponse.WriteError(c, fiber.StatusBadGateway, "bad_gateway", "Dedicated server returned an error: "+resp.Status())
-		return
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(h.postControllerURL, "/")+"/send-email", bytes.NewReader(data))
+	if err != nil {
+		return err
 	}
-
-	httpresponse.WriteJSON(
-		c,
-		fiber.StatusOK,
-		fiber.Map{
-			"message": "Key sent successfully to " + email,
-			"data":    targetResp,
-		},
-	)
+	request.Header.Set("Authorization", "Bearer "+h.postControllerToken)
+	request.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Do(request)
+	if err != nil {
+		return fmt.Errorf("send confirmation email: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("email service returned status %d", response.StatusCode)
+	}
+	return nil
 }
 
 // ConfirmRegistration handles the confirmation of a pending registration using a registration key
 func (h *AuthHandler) ConfirmRegistration(c fiber.Ctx) {
 	c.Set(fiber.HeaderCacheControl, "no-store")
 	c.Set("Referrer-Policy", "no-referrer")
-	user, err := h.userStore.ConfirmRegistration(c.Query("key"))
+	user, err := h.confirmRegistration(c.Context(), c.Query("key"))
 	if err != nil {
 		switch {
 		case errors.Is(err, storage.ErrRegistrationNotFound):
@@ -229,7 +235,7 @@ func (h *AuthHandler) ConfirmRegistration(c fiber.Ctx) {
 		return
 	}
 	// The account is committed; a later login can retry cloud profile initialization
-	profile, err := h.cloudStore.EnsureUserProfile(models.UserProfile{ID: user.ID, CreatedAt: time.Now().UTC()})
+	profile, err := h.ensureUserProfile(c.Context(), models.UserProfile{ID: user.ID, CreatedAt: time.Now().UTC()})
 	if err != nil {
 		h.logger.Error("confirmed user profile initialization failed", "user_id", user.ID, "err", err)
 		httpresponse.WriteError(c, fiber.StatusServiceUnavailable, "confirmation_session_failed", "account confirmed; please try signing in later")
@@ -256,13 +262,13 @@ func generateRegistrationKey() (string, error) {
 // Login validates credentials and issues a JWT
 func (h *AuthHandler) Login(c fiber.Ctx) {
 	var request models.LoginRequest
-	if err := json.NewDecoder(c.Request().BodyStream()).Decode(&request); err != nil {
+	if err := decodeUploadJSON(c, &request); err != nil {
 		httpresponse.WriteError(c, fiber.StatusBadRequest, "invalid_body", "invalid JSON")
 		return
 	}
 
 	request.Username = strings.TrimSpace(request.Username)
-	user, err := h.userStore.GetUserByUsername(request.Username)
+	user, err := h.getUserByUsername(c.Context(), request.Username)
 	if err != nil {
 		if errors.Is(err, storage.ErrUserNotFound) {
 			httpresponse.WriteError(
@@ -290,7 +296,7 @@ func (h *AuthHandler) Login(c fiber.Ctx) {
 		)
 		return
 	}
-	profile, err := h.cloudStore.EnsureUserProfile(models.UserProfile{
+	profile, err := h.ensureUserProfile(c.Context(), models.UserProfile{
 		ID:        user.ID,
 		CreatedAt: time.Now().UTC(),
 	})
@@ -349,11 +355,36 @@ func validEmail(value string) bool {
 	return err == nil && address.Address == value && strings.Contains(value, "@")
 }
 
-// generateID creates a cryptographically random hexadecimal identifier
-func generateID() string {
-	bytes := make([]byte, 16)
-	if _, err := rand.Read(bytes); err != nil {
-		panic("failed to obtain random bytes: " + err.Error())
+// Context-aware adapters preserve compatibility with existing injected account stores.
+func (h *AuthHandler) createPendingRegistration(ctx context.Context, r models.PendingRegistration) error {
+	if store, ok := h.userStore.(interface {
+		CreatePendingRegistrationContext(context.Context, models.PendingRegistration) error
+	}); ok {
+		return store.CreatePendingRegistrationContext(ctx, r)
 	}
-	return hex.EncodeToString(bytes)
+	return h.userStore.CreatePendingRegistration(r)
+}
+func (h *AuthHandler) confirmRegistration(ctx context.Context, key string) (models.User, error) {
+	if store, ok := h.userStore.(interface {
+		ConfirmRegistrationContext(context.Context, string) (models.User, error)
+	}); ok {
+		return store.ConfirmRegistrationContext(ctx, key)
+	}
+	return h.userStore.ConfirmRegistration(key)
+}
+func (h *AuthHandler) getUserByUsername(ctx context.Context, name string) (models.User, error) {
+	if store, ok := h.userStore.(interface {
+		GetUserByUsernameContext(context.Context, string) (models.User, error)
+	}); ok {
+		return store.GetUserByUsernameContext(ctx, name)
+	}
+	return h.userStore.GetUserByUsername(name)
+}
+func (h *AuthHandler) ensureUserProfile(ctx context.Context, profile models.UserProfile) (models.UserProfile, error) {
+	if store, ok := h.cloudStore.(interface {
+		EnsureUserProfileContext(context.Context, models.UserProfile) (models.UserProfile, error)
+	}); ok {
+		return store.EnsureUserProfileContext(ctx, profile)
+	}
+	return h.cloudStore.EnsureUserProfile(profile)
 }

@@ -125,6 +125,36 @@ func TestDashboardFileActions(t *testing.T) {
 					t.Error("incorrect localized tooltip text")
 				}
 				approved := status == models.FileApproved
+				selection := findElementByClass(row, "file-selection-checkbox")
+				if selection == nil {
+					t.Fatal("file selection checkbox not rendered")
+				}
+				if _, disabled := elementAttribute(selection, "disabled"); disabled {
+					t.Error("unavailable files must remain selectable for deletion")
+				}
+				menu := findElementByClass(row, "file-actions-menu")
+				more := findElementByClass(row, "file-table__more-btn")
+				if menu == nil || more == nil {
+					t.Fatal("file actions menu not rendered")
+				}
+				if _, hidden := elementAttribute(menu, "hidden"); !hidden {
+					t.Error("file actions menu must start closed")
+				}
+				if _, disabled := elementAttribute(more, "disabled"); disabled == approved {
+					t.Error("file actions menu availability does not match scan status")
+				}
+				menuID, _ := elementAttribute(menu, "id")
+				if controls, _ := elementAttribute(more, "aria-controls"); controls != menuID {
+					t.Error("actions button does not reference its menu")
+				}
+				for _, class := range []string{"file-table__share-btn", "file-table__download-btn", "permission-switch"} {
+					if findElementByClass(menu, class) == nil {
+						t.Errorf("%s must be inside the actions menu", class)
+					}
+				}
+				if findElementByClass(menu, "file-table__delete-btn") != nil {
+					t.Error("deletion must remain outside the actions menu")
+				}
 				if description, present := elementAttribute(row, "aria-describedby"); present == approved || (!approved && description != "fileStatusTooltip") {
 					t.Errorf("incorrect tooltip association: %q for status %s", description, status)
 				}

@@ -1,0 +1,12 @@
+{
+  "CORSRules": [
+    {
+      "ID": "LyrarmaBrowserUploads",
+      "AllowedOrigins": ["https://cloud.example.com"],
+      "AllowedMethods": ["PUT"],
+      "AllowedHeaders": ["content-type", "content-length", "x-amz-meta-upload-session", "x-amz-checksum-sha256"],
+      "ExposeHeaders": ["ETag", "x-amz-checksum-sha256"],
+      "MaxAgeSeconds": 300
+    }
+  ]
+}

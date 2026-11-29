@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lyrarma/cloud-api/src/uploadgateway"
 )
 
 const (
@@ -46,6 +48,7 @@ const (
 	s3SecretAccessKeyEnv           = "AWS_SECRET_ACCESS_KEY"
 	s3UsePathStyleEnv              = "S3_USE_PATH_STYLE"
 	scannerEnabledEnv              = "SCANNER_ENABLED"
+	scannerPausedEnv               = "SCANNER_PAUSED"
 	scannerWorkersEnv              = "SCANNER_WORKERS"
 	scannerPollIntervalEnv         = "SCANNER_POLL_INTERVAL"
 	scannerTimeoutEnv              = "SCANNER_TIMEOUT"
@@ -117,7 +120,7 @@ func Load() (Config, error) {
 		},
 		scanner: ScannerConfig{
 			enabled:           true,
-			workerCount:       2,
+			workerCount:       1,
 			pollInterval:      2 * time.Second,
 			timeout:           10 * time.Minute,
 			fileCommand:       value(values, scannerFileCommandEnv, "file"),
@@ -149,6 +152,20 @@ func Load() (Config, error) {
 		postControllerURL:           value(values, postControllerBaseURLEnv, ""),
 		postControllerToken:         value(values, postControllerTokenEnv, ""),
 		registrationConfirmationURL: value(values, registrationConfirmationURLEnv, ""),
+	}
+
+	if cfg.runtimeMemoryBytes, err = positiveMebibytesValue(values, "RUNTIME_MEMORY_MB", 256<<20); err != nil {
+		return Config{}, err
+	}
+	if cfg.runtimeMemoryBytes < 64<<20 {
+		return Config{}, fmt.Errorf("RUNTIME_MEMORY_MB must be at least 64")
+	}
+	if cfg.scanner.paused, err = boolValue(values, scannerPausedEnv, false); err != nil {
+		return Config{}, err
+	}
+
+	if cfg.uploads, err = loadUploads(values); err != nil {
+		return Config{}, err
 	}
 
 	if cfg.server.readTimeout, err = positiveDurationValue(values, serverReadTimeoutEnv, cfg.server.readTimeout); err != nil {
@@ -319,6 +336,12 @@ func mebibytesOrMaxValue(parsed int64, name string) (int64, error) {
 }
 
 func validateConfig(cfg Config) error {
+	if _, err := uploadgateway.New(cfg.uploads.GatewayURL, cfg.storage.endpoint, cfg.storage.quarantineBucket, cfg.storage.usePathStyle); err != nil {
+		return err
+	}
+	if cfg.scanner.workerCount > 16 {
+		return fmt.Errorf("SCANNER_WORKERS must not exceed 16")
+	}
 	if cfg.registrationConfirmationURL != "" {
 		link, err := url.Parse(cfg.registrationConfirmationURL)
 		if err != nil || (link.Scheme != "https" && link.Scheme != "http") || link.Hostname() == "" || link.User != nil || link.Fragment != "" {

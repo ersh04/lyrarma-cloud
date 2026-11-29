@@ -13,16 +13,19 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/lyrarma/cloud-api/src/httpresponse"
 	"github.com/lyrarma/cloud-api/src/middleware"
 	"github.com/lyrarma/cloud-api/src/models"
+	"github.com/lyrarma/cloud-api/src/services"
 	"github.com/lyrarma/cloud-api/src/storage"
 )
 
 // FolderHandler manages the folder hierarchy and bulk file operations
 type FolderHandler struct {
+	cleanupGrace  time.Duration
 	metadataStore *storage.SQLStore
 	fileStore     *storage.S3Store
 	logger        *slog.Logger
@@ -33,8 +36,10 @@ func NewFolderHandler(
 	metadataStore *storage.SQLStore,
 	fileStore *storage.S3Store,
 	logger *slog.Logger,
+	cleanupGrace time.Duration,
 ) *FolderHandler {
 	return &FolderHandler{
+		cleanupGrace:  cleanupGrace,
 		metadataStore: metadataStore,
 		fileStore:     fileStore,
 		logger:        logger,
@@ -61,13 +66,18 @@ func (h *FolderHandler) Create(c fiber.Ctx) {
 	userID := middleware.UserIDFromContext(c.Context())
 
 	name := strings.TrimSpace(c.FormValue("name"))
-	if name == "" || len(name) > 128 {
+	if name == "" || len(name) > 128 || name == "." || name == ".." || strings.ContainsAny(name, "/\\") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
 		httpresponse.WriteError(c, fiber.StatusBadRequest, "validation_error", "folder name must be between 1 and 128 characters")
 		return
 	}
 
+	id, err := services.NewID()
+	if err != nil {
+		httpresponse.WriteError(c, 503, "internal_error", "identifier generation unavailable")
+		return
+	}
 	entry := models.FolderEntry{
-		ID:        generateID(),
+		ID:        id,
 		OwnerID:   userID,
 		ParentID:  models.NormalizeFolderID(c.FormValue("parent_id")),
 		Name:      name,
@@ -134,7 +144,7 @@ func (h *FolderHandler) Delete(c fiber.Ctx) {
 		return
 	}
 
-	files, err := h.metadataStore.DeleteFolder(c.Context(), userID, folderID)
+	files, err := h.metadataStore.DeleteFolder(c.Context(), userID, folderID, h.cleanupGrace)
 	if err != nil {
 		if errors.Is(err, storage.ErrFolderNotFound) {
 			httpresponse.WriteError(c, fiber.StatusNotFound, "not_found", "folder not found")
@@ -143,31 +153,6 @@ func (h *FolderHandler) Delete(c fiber.Ctx) {
 		h.logger.Error("folder deletion failed", "folder_id", folderID, "err", err)
 		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "failed to delete folder")
 		return
-	}
-
-	for _, entry := range files {
-		if err := h.fileStore.DeleteFile(
-			c.Context(),
-			fileObjectKey(entry.OwnerID, entry.ID),
-		); err != nil {
-			h.logger.Error(
-				"orphaned S3 object after folder deletion",
-				"folder_id", folderID,
-				"file_id", entry.ID,
-				"err", err,
-			)
-		}
-		if err := h.fileStore.DeleteQuarantineFile(
-			c.Context(),
-			fileObjectKey(entry.OwnerID, entry.ID),
-		); err != nil {
-			h.logger.Error(
-				"orphaned quarantine object after folder deletion",
-				"folder_id", folderID,
-				"file_id", entry.ID,
-				"err", err,
-			)
-		}
 	}
 
 	h.logger.Info("folder deleted", "folder_id", folderID, "user_id", userID, "files", len(files))
@@ -220,7 +205,7 @@ func (h *FolderHandler) DownloadPublicFolder(c fiber.Ctx) {
 		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "failed to retrieve folder tree")
 		return
 	}
-	files, err := h.metadataStore.ListFiles(c.Context(), root.OwnerID, "")
+	files, err := h.metadataStore.FilesInFolderTree(c.Context(), root.OwnerID, root.ID)
 	if err != nil {
 		h.logger.Error("failed to retrieve folder files", "folder_id", root.ID, "err", err)
 		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "failed to retrieve folder files")

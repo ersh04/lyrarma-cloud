@@ -5,6 +5,8 @@ import "time"
 
 // Config contains a fully validated application settings snapshot
 type Config struct {
+	runtimeMemoryBytes          int64
+	uploads                     UploadConfig
 	server                      ServerConfig
 	web                         WebConfig
 	session                     SessionConfig
@@ -65,6 +67,7 @@ type JWTConfig struct {
 // ScannerConfig contains background file scanning settings
 type ScannerConfig struct {
 	enabled             bool
+	paused              bool
 	workerCount         int
 	pollInterval        time.Duration
 	timeout             time.Duration
@@ -90,6 +93,7 @@ func (c Config) Session() SessionConfig            { return c.session }
 func (c Config) Storage() StorageConfig            { return c.storage }
 func (c Config) JWT() JWTConfig                    { return c.jwt }
 func (c Config) Scanner() ScannerConfig            { return c.scanner }
+func (c Config) RuntimeMemoryBytes() int64         { return c.runtimeMemoryBytes }
 func (c Config) DatabaseURL() string               { return c.databaseURL }
 func (c Config) UsersDatabaseURL() string          { return c.usersDBURL }
 func (c Config) BetaTestKey() string               { return c.betaTestKey }
@@ -118,6 +122,7 @@ func (c JWTConfig) Secret() string                 { return c.secret }
 func (c JWTConfig) TokenTTL() time.Duration        { return c.tokenTTL }
 
 func (c ScannerConfig) Enabled() bool               { return c.enabled }
+func (c ScannerConfig) Paused() bool                { return c.paused }
 func (c ScannerConfig) WorkerCount() int            { return c.workerCount }
 func (c ScannerConfig) PollInterval() time.Duration { return c.pollInterval }
 func (c ScannerConfig) Timeout() time.Duration      { return c.timeout }

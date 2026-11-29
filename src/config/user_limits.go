@@ -55,12 +55,12 @@ func NewUserLimits(maxStorageBytes, maxFileBytes int64) (UserLimits, error) {
 	return UserLimits{maxStorageBytes: maxStorageBytes, maxFileBytes: maxFileBytes}, nil
 }
 
-// MaxStorageBytes возвращает квоту хранилища в байтах или -1 при отсутствии ограничения
+// MaxStorageBytes returns the storage quota in bytes, or -1 for no limit.
 func (l UserLimits) MaxStorageBytes() int64 {
 	return l.maxStorageBytes
 }
 
-// MaxFileBytes возвращает максимальный размер файла в байтах или -1 при отсутствии ограничения
+// MaxFileBytes returns the maximum file size in bytes, or -1 for no limit.
 func (l UserLimits) MaxFileBytes() int64 {
 	return l.maxFileBytes
 }
@@ -213,10 +213,10 @@ func (s UserLimitSet) PlanNames() []string {
 func (s UserLimitSet) HardMaxStorageBytes() int64 { return s.hardMaxStorageBytes }
 func (s UserLimitSet) HardMaxFileBytes() int64    { return s.hardMaxFileBytes }
 
-// RequestBodyLimit возвращает безопасный лимит тела multipart-запроса для Fiber
+// RequestBodyLimit returns a safe multipart request body limit for Fiber.
 func (s UserLimitSet) RequestBodyLimit() int {
 	if s.hardMaxFileBytes == -1 {
-		// Оставляем запас для дополнительного байта при проверке размера multipart-запроса
+		// Reserve one extra byte for the multipart size check.
 		return int(^uint(0)>>1) - 1
 	}
 	return int(s.hardMaxFileBytes + multipartOverheadBytes)

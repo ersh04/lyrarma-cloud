@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -15,9 +16,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	"github.com/lyrarma/cloud-api/src/uploadgateway"
 )
 
-// S3StoreConfig contains the connection parameters for S3
+// S3StoreConfig contains the S3 connection settings.
 type S3StoreConfig struct {
 	Bucket           string
 	QuarantineBucket string
@@ -26,18 +28,21 @@ type S3StoreConfig struct {
 	AccessKeyID      string
 	SecretAccessKey  string
 	UsePathStyle     bool
+	UploadGatewayURL string
 }
 
-// S3Store stores file content in an S3-compatible storage
+// S3Store stores file contents in S3-compatible storage.
 type S3Store struct {
 	bucket                string
 	quarantineBucket      string
 	client                *s3.Client
 	transferManagerClient *transfermanager.Client
 	presigner             *s3.PresignClient
+	uploadGateway         *uploadgateway.Gateway
+	streamUploads         chan struct{}
 }
 
-// NewS3Store creates a client for an S3-compatible storage
+// NewS3Store creates an S3-compatible storage client.
 func NewS3Store(ctx context.Context, settings S3StoreConfig) (*S3Store, error) {
 	settings.Bucket = strings.TrimSpace(settings.Bucket)
 	settings.QuarantineBucket = strings.TrimSpace(settings.QuarantineBucket)
@@ -62,8 +67,15 @@ func NewS3Store(ctx context.Context, settings S3StoreConfig) (*S3Store, error) {
 		return nil, fmt.Errorf("S3 access key and secret must be set together")
 	}
 
+	gateway, err := uploadgateway.New(settings.UploadGatewayURL, settings.Endpoint, settings.QuarantineBucket, settings.UsePathStyle)
+	if err != nil {
+		return nil, err
+	}
+
 	options := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(settings.Region),
+		awsconfig.WithHTTPClient(&http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: 30 * time.Second, TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: 90 * time.Second, MaxIdleConns: 100, MaxIdleConnsPerHost: 32}}),
+		awsconfig.WithRetryMaxAttempts(3),
 	}
 	if settings.AccessKeyID != "" {
 		options = append(options, awsconfig.WithCredentialsProvider(
@@ -93,9 +105,11 @@ func NewS3Store(ctx context.Context, settings S3StoreConfig) (*S3Store, error) {
 		client:           client,
 		transferManagerClient: transfermanager.New(client, func(o *transfermanager.Options) {
 			o.PartSizeBytes = 32 * 1024 * 1024
-			o.Concurrency = 5
+			o.Concurrency = 1
 		}),
-		presigner: s3.NewPresignClient(client),
+		presigner:     s3.NewPresignClient(client),
+		uploadGateway: gateway,
+		streamUploads: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -125,6 +139,22 @@ func (storage *S3Store) uploadFile(
 	body io.Reader,
 	contentType string,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Serialize Go-mediated uploads so concurrent callers cannot multiply part buffers.
+	// Browser uploads through Nginx and server-side S3 copies do not use this slot.
+	if storage.streamUploads != nil {
+		select {
+		case storage.streamUploads <- struct{}{}:
+			defer func() { <-storage.streamUploads }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, err := storage.transferManagerClient.UploadObject(ctx, &transfermanager.UploadObjectInput{
 		Bucket:      aws.String(bucket),
 		Key:         aws.String(key),
@@ -210,6 +240,9 @@ func (storage *S3Store) PromoteQuarantineFile(
 	}
 
 	var apiError smithy.APIError
+	if errors.As(err, &apiError) && (apiError.ErrorCode() == "EntityTooLarge" || (apiError.ErrorCode() == "InvalidRequest" && strings.Contains(strings.ToLower(apiError.ErrorMessage()), "5 gb"))) {
+		return storage.multipartPromotion(ctx, quarantineKey, fileKey, contentType)
+	}
 	if !errors.As(err, &apiError) || apiError.ErrorCode() != "InvalidRequest" ||
 		!strings.Contains(strings.ToLower(apiError.ErrorMessage()), "copying manifest objects is not supported") {
 		return fmt.Errorf("promote object %q from quarantine: %w", quarantineKey, err)
@@ -225,72 +258,4 @@ func (storage *S3Store) PromoteQuarantineFile(
 		return fmt.Errorf("promote object %q from quarantine using stream: %w", quarantineKey, err)
 	}
 	return nil
-}
-
-// CreateUploadURL creates a temporary URL for uploading an object to quarantine
-func (storage *S3Store) CreateUploadURL(
-	ctx context.Context,
-	key string,
-	contentType string,
-	lifetime time.Duration,
-) (string, error) {
-	request, err := storage.presigner.PresignPutObject(
-		ctx,
-		&s3.PutObjectInput{
-			Bucket:      aws.String(storage.quarantineBucket),
-			Key:         aws.String(key),
-			ContentType: aws.String(contentType),
-		},
-		func(options *s3.PresignOptions) {
-			options.Expires = lifetime
-		},
-	)
-	if err != nil {
-		return "", fmt.Errorf("create upload URL for object %q: %w", key, err)
-	}
-	return request.URL, nil
-}
-
-// CreateDownloadURL creates a temporary URL for downloading an object
-func (storage *S3Store) CreateDownloadURL(
-	ctx context.Context,
-	key string,
-	lifetime time.Duration,
-) (string, error) {
-	request, err := storage.presigner.PresignGetObject(
-		ctx,
-		&s3.GetObjectInput{
-			Bucket: aws.String(storage.bucket),
-			Key:    aws.String(key),
-		},
-		func(options *s3.PresignOptions) {
-			options.Expires = lifetime
-		},
-	)
-	if err != nil {
-		return "", fmt.Errorf("create download URL for object %q: %w", key, err)
-	}
-	return request.URL, nil
-}
-
-// GetFileMetadata returns the content type and size of an object in S3
-func (storage *S3Store) GetFileMetadata(
-	ctx context.Context,
-	key string,
-) (contentType string, contentLength int64, err error) {
-	result, err := storage.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(storage.bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		return "", 0, fmt.Errorf("get metadata for object %q: %w", key, err)
-	}
-
-	if result.ContentType != nil {
-		contentType = *result.ContentType
-	}
-	if result.ContentLength != nil {
-		contentLength = *result.ContentLength
-	}
-	return contentType, contentLength, nil
 }

@@ -25,6 +25,9 @@
   data-upload-progress="{{ t('upload_progress') }}"
   data-upload-complete="{{ t('upload_complete') }}"
   data-upload-rejected="{{ t('upload_rejected') }}"
+  data-storage-upload-unavailable="{{ t('storage_upload_unavailable') }}"
+  data-storage-upload-timeout="{{ t('storage_upload_timeout') }}"
+  data-storage-upload-rejected="{{ t('storage_upload_rejected') }}"
   data-network-error="{{ t('network_error') }}"
   data-upload-error="{{ t('upload_error') }}"
   data-file-scan-pending="{{ t('file_scan_pending') }}"
@@ -32,8 +35,13 @@
   data-share="{{ t('share') }}"
   data-download="{{ t('download') }}"
   data-access="{{ t('access') }}"
+  data-public="{{ t('public') }}"
+  data-private="{{ t('private') }}"
+  data-more-file-actions="{{ t('more_file_actions') }}"
   data-size-gb-unit="{{ t('size_gb_unit') }}"
   data-storage-of="{{ t('storage_of') }}"
+  data-confirm-delete-selected-files="{{ t('confirm_delete_selected_files') }}"
+  data-error-delete-selected-files="{{ t('error_delete_selected_files') }}"
   data-unlimited="{{ t('unlimited') }}"
   data-upload-rejected-no-limit="{{ t('upload_rejected_no_limit') }}"
 >
@@ -215,6 +223,15 @@
 
       {# ── File table ─────────────────────────────────────────────────── #}
       {% if files %}
+      <div class="file-selection-toolbar" aria-label="{{ t('select_files') }}">
+        <label class="file-selection-label">
+          <input type="checkbox" class="file-selection-input" id="selectAllFiles" />
+          <span>{{ t('select_all_files') }}</span>
+        </label>
+        <span id="selectedFileCount" class="file-selection-count" role="status" aria-live="polite"></span>
+        <button type="button" class="btn btn--sm btn--outline" id="clearFileSelection" hidden>{{ t('clear_selection') }}</button>
+        <button type="button" class="btn btn--sm btn--danger" id="deleteSelectedFiles" hidden>{{ t('delete_selected_files') }}</button>
+      </div>
       <div class="card card--table file-list" role="region" aria-labelledby="fileManagerTitle" tabindex="0">
         <table class="file-table" role="table" aria-labelledby="fileManagerTitle">
         <colgroup>
@@ -241,6 +258,9 @@
 
             {# File type icon and name #}
             <td role="cell" class="file-table__name" {% if f.is_approved %}title="{{ f.original_name }}"{% endif %}>
+              <label class="file-selection-label file-selection-label--row">
+                <input type="checkbox" class="file-selection-input file-selection-checkbox" data-file-id="{{ f.id }}" aria-label="{{ t('select_file') }}: {{ f.original_name }}" />
+              </label>
               <span class="file-icon">{{ filetype_icon(f.content_type) }}</span>
               <span class="file-table__name-text">{{ f.original_name }}</span>
             </td>
@@ -257,7 +277,29 @@
             </td>
 
             <td role="cell" class="file-table__access" data-label="{{ t('access') }}">
-              <label class="permission-switch" {% if f.is_approved %}title="{{ t('access') }}"{% endif %}>
+              <span class="file-access-label">{% if f.is_public %}{{ t('public') }}{% else %}{{ t('private') }}{% endif %}</span>
+            </td>
+
+            <td role="cell" class="file-table__actions">
+              <button type="button" class="btn btn--sm btn--outline file-table__action-btn file-table__more-btn" id="file-menu-button-{{ f.id }}" aria-label="{{ t('more_file_actions') }}: {{ f.original_name }}" aria-expanded="false" aria-controls="file-menu-{{ f.id }}" {% if f.is_approved %}title="{{ t('more_file_actions') }}"{% else %}disabled{% endif %}>⋯</button>
+              <div class="file-actions-menu" id="file-menu-{{ f.id }}" role="group" aria-labelledby="file-menu-button-{{ f.id }}" hidden>
+              <a
+                {% if f.is_approved %}href="/download/{{ f.id }}"{% else %}aria-disabled="true" role="link" tabindex="-1"{% endif %}
+                data-download-url="/download/{{ f.id }}"
+                class="file-actions-menu__item file-table__download-btn"
+                {% if f.is_approved %}title="{{ t('download') }}"{% endif %}
+              >⬇ {{ t("download") }}</a>
+              <button
+                type="button"
+                class="file-actions-menu__item file-table__share-btn"
+                data-file-id="{{ f.id }}"
+                data-public-url="/shared-file/{{ f.id }}"
+                data-is-public="{% if f.is_public %}true{% else %}false{% endif %}"
+                {% if f.is_approved %}title="{{ t('share') }}"{% endif %}
+                aria-label="{{ t('share') }}"
+                {% if not f.is_approved %}disabled{% endif %}
+              >↗ {{ t('share') }}</button>
+              <label class="permission-switch file-actions-menu__permission" {% if f.is_approved %}title="{{ t('access') }}"{% endif %}>
                 <input
                   type="checkbox"
                   class="permission-switch__input"
@@ -273,27 +315,7 @@
                   {{ t("public") }}
                 </span>
               </label>
-            </td>
-
-            <td role="cell" class="file-table__actions">
-              <button
-                type="button"
-                class="btn btn--sm btn--outline file-table__action-btn file-table__share-btn"
-                data-file-id="{{ f.id }}"
-                data-public-url="/shared-file/{{ f.id }}"
-                data-is-public="{% if f.is_public %}true{% else %}false{% endif %}"
-                {% if f.is_approved %}title="{{ t('share') }}"{% endif %}
-                aria-label="{{ t('share') }}"
-                {% if not f.is_approved %}disabled{% endif %}
-              >↗</button>
-
-              {# Download button #}
-              <a
-                {% if f.is_approved %}href="/download/{{ f.id }}"{% else %}aria-disabled="true" role="link" tabindex="-1"{% endif %}
-                data-download-url="/download/{{ f.id }}"
-                class="btn btn--sm btn--outline file-table__action-btn file-table__download-btn"
-                {% if f.is_approved %}title="{{ t('download') }}"{% endif %}
-              >⬇ {{ t("download") }}</a>
+              </div>
 
               {# Delete button uses a POST form because browsers do not support DELETE forms #}
               <form
@@ -326,6 +348,10 @@
         <p class="empty-state__hint">{{ t("empty_files_hint") }}</p>
       </div>
       {% endif %}
+      <nav aria-label="{{ t('pagination') }}">
+        {% if has_previous_page %}<a href="{{ previous_page }}">{{ t('previous_page') }}</a>{% endif %}
+        {% if has_next_page %}<a href="{{ next_page }}">{{ t('next_page') }}</a>{% endif %}
+      </nav>
     </section>
   </div>
 
@@ -333,5 +359,6 @@
 
 <div id="fileStatusTooltip" class="file-status-tooltip" role="tooltip" hidden>{{ t('file_scan_pending') }}</div>
 
+<script src="/static/uploads.js"></script>
 <script src="/static/dashboard.js"></script>
 {% endblock %}

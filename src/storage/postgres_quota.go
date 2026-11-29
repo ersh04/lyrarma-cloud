@@ -113,7 +113,7 @@ func reserveUpload(
 
 // ReleaseUploadReservation releases an existing quota reservation
 func (s *SQLStore) ReleaseUploadReservation(ctx context.Context, userID, reservationID string) error {
-	if _, err := s.db.Exec(ctx, deleteUploadReservationSQL, reservationID, userID); err != nil {
+	if _, err := s.db.Exec(ctx, `DELETE FROM upload_reservations r WHERE id=$1 AND owner_id=$2 AND NOT EXISTS(SELECT 1 FROM upload_sessions s WHERE s.reservation_id=r.id)`, reservationID, userID); err != nil {
 		return fmt.Errorf("release quota reservation: %w", err)
 	}
 	return nil
@@ -137,6 +137,21 @@ func (s *SQLStore) CommitReservedFile(
 	defer func() {
 		_ = tx.Rollback(ctx)
 	}()
+
+	if err := lockQuotaOwner(ctx, tx, entry.OwnerID); err != nil {
+		return err
+	}
+
+	existing, lookupErr := scanFile(tx.QueryRow(ctx, selectOwnedFileSQL, entry.ID, entry.OwnerID))
+	if lookupErr == nil {
+		if existing.Size != entry.Size || existing.OriginalName != entry.OriginalName {
+			return fmt.Errorf("existing file does not match reservation commit")
+		}
+		return tx.Commit(ctx)
+	}
+	if !errors.Is(lookupErr, pgx.ErrNoRows) {
+		return fmt.Errorf("reconcile existing file metadata: %w", lookupErr)
+	}
 
 	var reservedSize int64
 	err = tx.QueryRow(ctx, selectUploadReservationSQL, reservationID, entry.OwnerID).Scan(&reservedSize)

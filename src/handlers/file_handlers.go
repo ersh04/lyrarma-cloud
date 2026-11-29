@@ -3,9 +3,11 @@ package handlers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"mime"
+	"net/http"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -17,31 +19,50 @@ import (
 	"github.com/lyrarma/cloud-api/src/httpresponse"
 	"github.com/lyrarma/cloud-api/src/middleware"
 	"github.com/lyrarma/cloud-api/src/models"
+	"github.com/lyrarma/cloud-api/src/services"
 	"github.com/lyrarma/cloud-api/src/storage"
 )
 
-// FileHandler manages file operations and connects PostgreSQL with S3
+type fileMetadata interface {
+	GetFile(context.Context, string, string) (models.FileEntry, error)
+	GetPublicFile(context.Context, string) (models.FileEntry, error)
+	ListFilesPage(context.Context, string, string, int, int) ([]models.FileEntry, int, error)
+	RequestFileDeletion(context.Context, string, string) error
+	UpdateFilePermission(context.Context, string, string, bool) error
+}
+
+type uploadWorkflow interface {
+	Settings() config.UploadConfig
+	Create(context.Context, string, models.UploadRequest) (models.UploadSession, error)
+	Get(context.Context, string, string) (models.UploadSession, error)
+	Sign(context.Context, string, string, int, string) (models.SignedUpload, error)
+	Parts(context.Context, string, string) ([]models.UploadPart, error)
+	Complete(context.Context, string, string) (models.FileEntry, error)
+	Abort(context.Context, string, string) error
+	LegacyUpload(context.Context, string, models.UploadRequest, io.Reader) (models.FileEntry, error)
+}
+
+// FileHandler connects HTTP file operations to business and persistence boundaries.
 type FileHandler struct {
-	metadataStore *storage.SQLStore
-	userStore     *storage.UserStore
+	legacySlots   chan struct{}
+	uploads       uploadWorkflow
+	metadataStore fileMetadata
 	s3Storage     *storage.S3Store
-	limits        config.UserLimitSet
 	logger        *slog.Logger
 }
 
 // NewFileHandler creates a file handler with the provided dependencies
 func NewFileHandler(
-	metadataStore *storage.SQLStore,
-	userStore *storage.UserStore,
+	metadataStore fileMetadata,
 	s3Storage *storage.S3Store,
-	limits config.UserLimitSet,
 	logger *slog.Logger,
+	uploads *services.UploadService,
 ) *FileHandler {
 	return &FileHandler{
+		legacySlots:   make(chan struct{}, 8),
+		uploads:       uploads,
 		metadataStore: metadataStore,
-		userStore:     userStore,
 		s3Storage:     s3Storage,
-		limits:        limits,
 		logger:        logger,
 	}
 }
@@ -51,7 +72,24 @@ func (h *FileHandler) FileList(c fiber.Ctx) error {
 	userID := middleware.UserIDFromContext(c.Context())
 	folderID := models.NormalizeFolderID(c.Query("folder_id"))
 
-	entries, err := h.metadataStore.ListFiles(c.Context(), userID, folderID)
+	limit, offset := 200, 0
+	if raw := c.Query("limit"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > 1000 {
+			httpresponse.WriteError(c, 400, "validation_error", "limit must be between 1 and 1000")
+			return nil
+		}
+		limit = value
+	}
+	if raw := c.Query("offset"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 0 || value > 1000000 {
+			httpresponse.WriteError(c, 400, "validation_error", "invalid offset")
+			return nil
+		}
+		offset = value
+	}
+	entries, total, err := h.metadataStore.ListFilesPage(c.Context(), userID, folderID, limit, offset)
 	if err != nil {
 		h.logger.Error("failed to retrieve file list", "user_id", userID, "folder_id", folderID, "err", err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
@@ -62,163 +100,67 @@ func (h *FileHandler) FileList(c fiber.Ctx) error {
 
 	return c.Status(fiber.StatusOK).JSON(models.FileListResponse{
 		Files: entries,
-		Total: len(entries),
+		Total: total,
+		Limit: limit, Offset: offset,
 	})
 }
 
-// UploadFile validates quota, uploads a file to quarantine, and stores its metadata
+// UploadFile preserves the legacy multipart contract for small uploads only.
 func (h *FileHandler) UploadFile(c fiber.Ctx) {
-	userID := middleware.UserIDFromContext(c.Context())
-	folderID := models.NormalizeFolderID(c.Query("folder_id"))
-
-	userLimits, err := h.userLimits(c.Context(), userID)
-	if err != nil {
-		if errors.Is(err, storage.ErrUserNotFound) {
-			httpresponse.WriteError(c, fiber.StatusUnauthorized, "unauthorized", "user no longer exists")
-			return
-		}
-		h.logger.Error("failed to determine user limits", "user_id", userID, "err", err)
-		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "failed to determine upload limits")
+	select {
+	case h.legacySlots <- struct{}{}:
+		defer func() { <-h.legacySlots }()
+	case <-c.Context().Done():
+		httpresponse.WriteError(c, 503, "upload_busy", "upload capacity is busy")
 		return
 	}
+	c.Set("Deprecation", "true")
+	c.Set("Link", "</api/files/uploads>; rel=\"successor-version\"")
 
-	if folderID != "root" {
-		if _, err := h.metadataStore.GetFolder(c.Context(), userID, folderID); err != nil {
-			if errors.Is(err, storage.ErrFolderNotFound) {
-				httpresponse.WriteError(c, fiber.StatusNotFound, "folder_not_found", "folder not found")
-				return
-			}
-			h.logger.Error("failed to validate upload folder", "folder_id", folderID, "err", err)
-			httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "failed to validate folder")
-			return
-		}
-	}
-
+	limit := h.uploads.Settings().LegacyMaxBytes
 	req := c.Request()
-	if req == nil {
-		httpresponse.WriteError(c, fiber.StatusBadRequest, "invalid_request", "request is nil")
+	// Limit parsing before MultipartForm can spill a large request to disk.
+	if req.Header.ContentLength() < 0 || int64(req.Header.ContentLength()) > limit+(1<<20) {
+		httpresponse.WriteError(c, 413, "too_large", "use /api/files/uploads for large files")
 		return
 	}
-
 	form, err := req.MultipartForm()
 	if err != nil {
-		httpresponse.WriteError(c, fiber.StatusBadRequest, "parse_error", "invalid multipart form")
+		httpresponse.WriteError(c, 400, "invalid_body", "invalid multipart form")
 		return
 	}
 	defer form.RemoveAll()
-
 	header, err := c.FormFile("file")
 	if err != nil {
-		httpresponse.WriteError(c, fiber.StatusBadRequest, "missing_file", "the 'file' field is missing from the form")
+		httpresponse.WriteError(c, 400, "missing_file", "file is required")
 		return
 	}
-
+	if header.Size > limit {
+		h.uploadError(c, services.ErrFileTooLarge)
+		return
+	}
 	file, err := header.Open()
 	if err != nil {
-		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "failed to open uploaded file")
+		h.uploadError(c, err)
 		return
 	}
-
 	defer file.Close()
-
-	fileName := safeName(header.Filename, "")
-	if fileName == "" {
-		httpresponse.WriteError(c, fiber.StatusBadRequest, "validation_error", "file name is invalid")
+	sample := make([]byte, 512)
+	n, err := file.Read(sample)
+	if err != nil && !errors.Is(err, io.EOF) {
+		h.uploadError(c, err)
 		return
 	}
-
-	size, err := file.Seek(0, io.SeekEnd)
+	if _, err = file.Seek(0, io.SeekStart); err != nil {
+		h.uploadError(c, err)
+		return
+	}
+	entry, err := h.uploads.LegacyUpload(c.Context(), middleware.UserIDFromContext(c.Context()), models.UploadRequest{Name: header.Filename, FolderID: c.Query("folder_id"), Size: header.Size, ContentType: http.DetectContentType(sample[:n])}, file)
 	if err != nil {
-		h.logger.Error("failed to determine upload size", "user_id", userID, "err", err)
-		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "failed to read uploaded file")
+		h.uploadError(c, err)
 		return
 	}
-	if !userLimits.AllowsFile(size) {
-		httpresponse.WriteError(c, fiber.StatusRequestEntityTooLarge, "too_large", "file size exceeds the allowed limit")
-		return
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		h.logger.Error("failed to rewind uploaded file", "user_id", userID, "err", err)
-		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "failed to read uploaded file")
-		return
-	}
-
-	contentType := mime.TypeByExtension(strings.ToLower(filepath.Ext(fileName)))
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-
-	entry := models.FileEntry{
-		ID:           generateID(),
-		OwnerID:      userID,
-		FolderID:     folderID,
-		OriginalName: fileName,
-		Size:         size,
-		ContentType:  contentType,
-		Status:       models.FileUploading,
-		UploadedAt:   time.Now().UTC(),
-	}
-	objectKey := fileObjectKey(entry.OwnerID, entry.ID)
-	reservationID := generateID()
-	if err := h.metadataStore.ReserveUpload(
-		c.Context(),
-		userID,
-		reservationID,
-		size,
-		userLimits.MaxStorageBytes(),
-	); err != nil {
-		if errors.Is(err, storage.ErrStorageQuotaExceeded) {
-			httpresponse.WriteError(c, fiber.StatusInsufficientStorage, "storage_quota_exceeded", "storage quota exceeded")
-			return
-		}
-		h.logger.Error("failed to reserve storage quota", "user_id", userID, "err", err)
-		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "failed to reserve storage quota")
-		return
-	}
-
-	reservationActive := true
-	defer func() {
-		if !reservationActive {
-			return
-		}
-		cleanupContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := h.metadataStore.ReleaseUploadReservation(cleanupContext, userID, reservationID); err != nil {
-			h.logger.Error("failed to release storage reservation", "user_id", userID, "reservation_id", reservationID, "err", err)
-		}
-	}()
-
-	if err := h.s3Storage.UploadQuarantineFile(c.Context(), objectKey, file, entry.ContentType); err != nil {
-		h.logger.Error("file upload to S3 failed", "file_id", entry.ID, "user_id", userID, "err", err)
-		httpresponse.WriteError(c, fiber.StatusInternalServerError, "save_error", "failed to save file")
-		return
-	}
-
-	if err := h.metadataStore.CommitReservedFile(c.Context(), entry, reservationID); err != nil {
-		cleanupContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		cleanupErr := h.s3Storage.DeleteQuarantineFile(cleanupContext, objectKey)
-		cancel()
-		if cleanupErr != nil {
-			h.logger.Error("failed to roll back S3 upload", "file_id", entry.ID, "err", cleanupErr)
-		}
-		if errors.Is(err, storage.ErrFolderNotFound) {
-			httpresponse.WriteError(c, fiber.StatusNotFound, "folder_not_found", "folder not found")
-			return
-		}
-		h.logger.Error("file metadata save failed", "file_id", entry.ID, "user_id", userID, "err", err)
-		httpresponse.WriteError(c, fiber.StatusInternalServerError, "save_error", "failed to save file")
-		return
-	}
-	reservationActive = false
-
-	h.logger.Info(
-		"file uploaded",
-		"file_id", entry.ID,
-		"user_id", userID,
-		"name", entry.OriginalName,
-		"size", entry.Size,
-	)
-	httpresponse.WriteJSON(c, fiber.StatusCreated, entry)
+	httpresponse.WriteJSON(c, 201, entry)
 }
 
 // DownloadFile sends the contents of a file to its owner
@@ -259,32 +201,68 @@ func (h *FileHandler) DownloadPublicFile(c fiber.Ctx) {
 }
 
 func (h *FileHandler) streamFile(c fiber.Ctx, entry models.FileEntry) {
-	body, _, err := h.s3Storage.DownloadFile(
-		c.Context(),
-		fileObjectKey(entry.OwnerID, entry.ID),
-	)
+	rangeHeader := c.Get("Range")
+	etag := ""
+	if entry.SHA256 != "" {
+		etag = "\"" + entry.SHA256 + "\""
+		c.Set("ETag", etag)
+	}
+	if value := c.Get("If-Range"); value != "" && value != etag && value != entry.UploadedAt.UTC().Format(http.TimeFormat) {
+		rangeHeader = ""
+	}
+	requested, err := services.ParseByteRange(rangeHeader, entry.Size)
+	c.Set("Accept-Ranges", "bytes")
 	if err != nil {
-		h.logger.Error("failed to download file from S3", "file_id", entry.ID, "err", err)
-		httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "failed to download file")
+		c.Set("Content-Range", fmt.Sprintf("bytes */%d", entry.Size))
+		httpresponse.WriteError(c, 416, "invalid_range", "range not satisfiable")
 		return
 	}
-
+	rangeValue := ""
+	length := entry.Size
+	if requested != nil {
+		rangeValue = fmt.Sprintf("bytes=%d-%d", requested.Start, requested.End)
+		length = requested.End - requested.Start + 1
+	}
+	ctx, cancel := context.WithTimeout(c.Context(), 6*time.Hour)
+	body, size, err := h.s3Storage.DownloadRange(ctx, fileObjectKey(entry.OwnerID, entry.ID), rangeValue)
+	if err != nil {
+		cancel()
+		h.logger.LogAttrs(c.Context(), slog.LevelError, "failed to open download", append(storage.ErrorLogAttrs(err), slog.String("file_id", entry.ID))...)
+		httpresponse.WriteError(c, 503, "storage_unavailable", "failed to open download")
+		return
+	}
+	if size != length {
+		body.Close()
+		cancel()
+		httpresponse.WriteError(c, 503, "size_mismatch", "stored object length mismatch")
+		return
+	}
+	stream := &downloadStream{ReadCloser: body, cancel: cancel}
 	contentType := entry.ContentType
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-
 	c.Set("Content-Type", contentType)
-	c.Set(
-		"Content-Disposition",
-		mime.FormatMediaType("attachment", map[string]string{"filename": entry.OriginalName}),
-	)
-
-	if err := c.SendStream(body, int(entry.Size)); err != nil {
-		_ = body.Close()
-		h.logger.Error("file streaming failed", "file_id", entry.ID, "err", err)
+	c.Set("X-Content-Type-Options", "nosniff")
+	c.Set("Cache-Control", "private, no-store")
+	c.Set("Last-Modified", entry.UploadedAt.UTC().Format(http.TimeFormat))
+	c.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": entry.OriginalName}))
+	if requested != nil {
+		c.Status(206)
+		c.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", requested.Start, requested.End, entry.Size))
+	}
+	if err := c.SendStream(stream, int(length)); err != nil {
+		stream.Close()
+		h.logger.Error("file streaming failed", "file_id", entry.ID)
 	}
 }
+
+type downloadStream struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (s *downloadStream) Close() error { s.cancel(); return s.ReadCloser.Close() }
 
 // GetPublicFileInfo returns metadata for a public file
 func (h *FileHandler) GetPublicFileInfo(c fiber.Ctx) {
@@ -319,31 +297,42 @@ func (h *FileHandler) FileInfo(c fiber.Ctx) {
 	httpresponse.WriteJSON(c, fiber.StatusOK, entry)
 }
 
-// DeleteFile removes metadata and objects from both S3 buckets
-func (h *FileHandler) DeleteFile(c fiber.Ctx) {
-	userID := middleware.UserIDFromContext(c.Context())
-	fileID := strings.TrimSpace(c.Params("fileID"))
-	if fileID == "" {
-		httpresponse.WriteError(c, fiber.StatusBadRequest, "missing_param", "fileID is missing")
+// DeleteFiles returns one result per item after durable logical deletion.
+func (h *FileHandler) DeleteFiles(c fiber.Ctx) {
+	ids := strings.Split(c.Params("fileIDs"), ",")
+	if len(ids) > 100 {
+		httpresponse.WriteError(c, 400, "validation_error", "at most 100 files per request")
 		return
 	}
-
-	entry, err := h.metadataStore.DeleteFile(c.Context(), userID, fileID)
-	if err != nil {
-		h.handleFileLookupError(c, "file deletion failed", fileID, err)
-		return
+	results := make([]map[string]any, 0, len(ids))
+	failed := false
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		code := 202
+		var err error
+		if !services.ValidID(id) {
+			code = 400
+		} else {
+			err = h.metadataStore.RequestFileDeletion(c.Context(), middleware.UserIDFromContext(c.Context()), id)
+			if errors.Is(err, storage.ErrFileNotFound) {
+				code = 404
+			} else if err != nil {
+				code = 503
+			}
+		}
+		if code >= 400 {
+			failed = true
+		}
+		results = append(results, map[string]any{"id": id, "status": code})
 	}
-
-	objectKey := fileObjectKey(entry.OwnerID, entry.ID)
-	if err := h.s3Storage.DeleteFile(c.Context(), objectKey); err != nil {
-		h.logger.Error("orphaned S3 object after metadata deletion", "file_id", entry.ID, "err", err)
+	status := fiber.StatusOK
+	if failed {
+		status = 207
+		if len(results) == 1 {
+			status = results[0]["status"].(int)
+		}
 	}
-	if err := h.s3Storage.DeleteQuarantineFile(c.Context(), objectKey); err != nil {
-		h.logger.Error("orphaned quarantine object after metadata deletion", "file_id", entry.ID, "err", err)
-	}
-
-	h.logger.Info("file deleted", "file_id", fileID, "user_id", userID)
-	httpresponse.WriteJSON(c, fiber.StatusOK, models.SuccessResponse{Message: "file deleted"})
+	httpresponse.WriteJSON(c, status, fiber.Map{"message": "deletion results", "results": results})
 }
 
 // ChangeFilePermission changes whether an owned file is public
@@ -392,14 +381,6 @@ func (h *FileHandler) handleFileLookupError(
 	}
 	h.logger.Error(logMessage, "file_id", fileID, "err", err)
 	httpresponse.WriteError(c, fiber.StatusInternalServerError, "internal_error", "internal server error")
-}
-
-func (h *FileHandler) userLimits(ctx context.Context, userID string) (config.UserLimits, error) {
-	plans, err := h.userStore.GetUserPlans(ctx, userID)
-	if err != nil {
-		return config.UserLimits{}, err
-	}
-	return h.limits.ForPlans(plans)
 }
 
 func fileObjectKey(ownerID, fileID string) string {

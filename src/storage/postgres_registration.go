@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -55,7 +56,14 @@ var (
 
 // ConfirmRegistration atomically creates an account and consumes its pending request
 func (s *UserStore) ConfirmRegistration(key string) (models.User, error) {
-	return confirmPendingRegistration(context.Background(), s.db.Begin, key, s.validateAssignedPlans)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return s.ConfirmRegistrationContext(ctx, key)
+}
+
+// ConfirmRegistrationContext consumes the confirmation key within the caller's deadline.
+func (s *UserStore) ConfirmRegistrationContext(ctx context.Context, key string) (models.User, error) {
+	return confirmPendingRegistration(ctx, s.db.Begin, key, s.validateAssignedPlans)
 }
 
 func confirmPendingRegistration(ctx context.Context, begin func(context.Context) (pgx.Tx, error), key string, validatePlans func([]string) error) (models.User, error) {
@@ -128,13 +136,19 @@ func (s *UserStore) initPendingRegistrations(ctx context.Context) error {
 
 // CreatePendingRegistration stores a request separately from users and cloud profiles
 func (s *UserStore) CreatePendingRegistration(request models.PendingRegistration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return s.CreatePendingRegistrationContext(ctx, request)
+}
+
+// CreatePendingRegistrationContext stores a pending account with request cancellation.
+func (s *UserStore) CreatePendingRegistrationContext(ctx context.Context, request models.PendingRegistration) error {
 	if err := s.validateAssignedPlans(request.Plan); err != nil {
 		return err
 	}
 	if request.ConfirmationKey == "" || request.CreatedAt.IsZero() || !request.ExpiresAt.After(request.CreatedAt) {
 		return fmt.Errorf("invalid pending registration key or lifetime")
 	}
-	ctx := context.Background()
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin pending registration: %w", err)

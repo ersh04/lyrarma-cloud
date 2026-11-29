@@ -46,13 +46,14 @@ func RequireAuth(jwtSecret string) func(c fiber.Ctx) error {
 			parts[1],
 			claims,
 			func(token *jwt.Token) (any, error) {
-				if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+				if token.Method != jwt.SigningMethodHS256 {
 					return nil, jwt.ErrSignatureInvalid
 				}
 				return []byte(jwtSecret), nil
 			},
+			jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired(),
 		)
-		if err != nil || !token.Valid {
+		if err != nil || !token.Valid || !validUserID(claims.UserID) {
 			return writeUnauthorized(c, "invalid or expired token")
 		}
 
@@ -69,4 +70,16 @@ func UserIDFromContext(ctx context.Context) string {
 
 func writeUnauthorized(c fiber.Ctx, reason string) error {
 	return httpresponse.WriteError(c, fiber.StatusUnauthorized, "unauthorized", reason)
+}
+
+func validUserID(id string) bool {
+	if id == "" || len(id) > 128 || id == "." || id == ".." {
+		return false
+	}
+	for _, c := range id {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
 }

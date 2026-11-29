@@ -31,20 +31,16 @@ func scanFolder(row rowScanner) (models.FolderEntry, error) {
 // CreateFolder saves a folder in PostgreSQL
 func (s *SQLStore) CreateFolder(ctx context.Context, entry models.FolderEntry) error {
 	entry.ParentID = models.NormalizeFolderID(entry.ParentID)
-	if entry.ParentID != "root" {
-		if _, err := s.GetFolder(ctx, entry.OwnerID, entry.ParentID); err != nil {
+	err := s.WithTransaction(ctx, func(tx pgx.Tx) error {
+		if err := lockQuotaOwner(ctx, tx, entry.OwnerID); err != nil {
 			return err
 		}
-	}
-
-	_, err := s.db.Exec(ctx, insertFolderSQL,
-		entry.ID,
-		entry.OwnerID,
-		entry.ParentID,
-		entry.Name,
-		entry.IsPublic,
-		entry.CreatedAt,
-	)
+		if err := validateUploadFolder(ctx, tx, entry.OwnerID, entry.ParentID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, insertFolderSQL, entry.ID, entry.OwnerID, entry.ParentID, entry.Name, entry.IsPublic, entry.CreatedAt)
+		return err
+	})
 	if err == nil {
 		return nil
 	}
@@ -141,62 +137,4 @@ func (s *SQLStore) FolderTree(
 		return nil, fmt.Errorf("read folder tree: %w", err)
 	}
 	return entries, nil
-}
-
-// DeleteFolder removes a folder tree and returns metadata for the files it contained
-func (s *SQLStore) DeleteFolder(
-	ctx context.Context,
-	userID, folderID string,
-) ([]models.FileEntry, error) {
-	folders, err := s.FolderTree(ctx, userID, folderID)
-	if err != nil {
-		return nil, err
-	}
-	if len(folders) == 0 {
-		return nil, ErrFolderNotFound
-	}
-
-	folderIDs := make([]string, 0, len(folders))
-	for _, folder := range folders {
-		folderIDs = append(folderIDs, folder.ID)
-	}
-
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin delete folder: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
-
-	rows, err := tx.Query(ctx, selectFilesInFoldersSQL, userID, folderIDs)
-	if err != nil {
-		return nil, fmt.Errorf("get files in folder to delete: %w", err)
-	}
-
-	files := make([]models.FileEntry, 0)
-	for rows.Next() {
-		entry, scanErr := scanFile(rows)
-		if scanErr != nil {
-			rows.Close()
-			return nil, fmt.Errorf("read file in folder to delete: %w", scanErr)
-		}
-		files = append(files, entry)
-	}
-	rowsErr := rows.Err()
-	rows.Close()
-	if rowsErr != nil {
-		return nil, fmt.Errorf("read files in folder to delete: %w", rowsErr)
-	}
-
-	if _, err := tx.Exec(ctx, deleteFilesInFoldersSQL, userID, folderIDs); err != nil {
-		return nil, fmt.Errorf("delete files in folder: %w", err)
-	}
-	if _, err := tx.Exec(ctx, deleteFolderTreeSQL, userID, folderIDs); err != nil {
-		return nil, fmt.Errorf("delete folder tree: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit delete folder: %w", err)
-	}
-	return files, nil
 }

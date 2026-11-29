@@ -48,7 +48,11 @@ func TestPublicPolicies(t *testing.T) {
 			if response.StatusCode != 200 || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/html") {
 				t.Fatalf("unexpected policy response: status=%d, type=%q", response.StatusCode, response.Header.Get("Content-Type"))
 			}
-			for _, expected := range []string{test.title, test.section, `lang="` + test.lang + `"`, "support@lyrarma.com", "Щекатуров Святослав Кириллович", `href="/register"`, "/set-language/ru?next=", "/set-language/en?next="} {
+			operator := "Щекатуров Святослав Кириллович"
+			if test.lang == "en" {
+				operator = "Svyatoslav Kirillovich Shchekaturov"
+			}
+			for _, expected := range []string{test.title, test.section, `lang="` + test.lang + `"`, "support@lyrarma.com", operator, `href="/register"`, "/set-language/ru?next=", "/set-language/en?next="} {
 				if !strings.Contains(string(body), expected) {
 					t.Errorf("policy HTML is missing %q", expected)
 				}

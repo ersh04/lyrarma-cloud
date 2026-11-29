@@ -1,3 +1,4 @@
+// Package scanner inspects quarantined bytes before promoting approved objects.
 package scanner
 
 import (
@@ -11,6 +12,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,6 +96,10 @@ func (s *Service) Start(parent context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s.cancel = cancel
+	if s.settings.Paused() {
+		s.logger.Warn("file scanner paused; quarantined files remain pending and are not promoted")
+		return nil
+	}
 	if !s.settings.Enabled() {
 		s.logger.Info("file scanning disabled; workers only promote uploaded files")
 	}
@@ -136,14 +142,39 @@ func (s *Service) worker(ctx context.Context, workerID int) {
 			timer.Reset(s.settings.PollInterval())
 			continue
 		}
+		s.logger.Info("file scan started", "worker_id", workerID, "file_id", entry.ID, "size_bytes", entry.Size, "tools_enabled", s.settings.Enabled())
 		s.process(ctx, entry, scanStartedAt)
 		timer.Reset(0)
 	}
 }
 
 func (s *Service) process(parent context.Context, entry models.FileEntry, scanStartedAt time.Time) {
+	lockContext, cancelLock := context.WithTimeout(parent, 30*time.Second)
+	unlock, err := s.metadataStore.LockOperation(lockContext, "file:"+entry.ID)
+	cancelLock()
+	if err != nil {
+		s.logger.Warn("scanner coordination unavailable", "file_id", entry.ID)
+		return
+	}
+	defer unlock()
+	current, err := s.metadataStore.FileScanCurrent(parent, entry.ID, scanStartedAt)
+	if err != nil || !current {
+		return
+	}
+
 	scanContext, cancelScan := context.WithTimeout(parent, s.settings.Timeout())
 	result := s.inspect(scanContext, entry)
+
+	if result.status == models.FileApproved {
+		expected, err := s.metadataStore.ExpectedFileSHA256(scanContext, entry.ID)
+		if err != nil {
+			result.status = models.FileFailed
+			result.reason = reasonScannerError
+		} else if expected != "" && expected != result.sha256 {
+			result.status = models.FileBlocked
+			result.reason = reasonInvalidFile
+		}
+	}
 	objectKey := fileObjectKey(entry.OwnerID, entry.ID)
 	promoted := false
 	if result.status == models.FileApproved {
@@ -173,22 +204,14 @@ func (s *Service) process(parent context.Context, entry models.FileEntry, scanSt
 		}
 		return
 	}
-	if result.status != models.FileApproved {
-		if err := s.fileStore.DeleteFile(persistContext, objectKey); err != nil {
-			s.logger.Error("failed to remove non-approved production object", "file_id", entry.ID, "err", err)
-		}
-	}
-	if result.status == models.FileApproved || result.status == models.FileBlocked {
-		if err := s.fileStore.DeleteQuarantineFile(persistContext, objectKey); err != nil {
-			s.logger.Error("failed to remove quarantine object", "file_id", entry.ID, "err", err)
-		}
-	}
+	// CompleteFileScan atomically queues durable cleanup; maintenance retries S3 failures.
+
 	s.logger.Info("file scan completed", "file_id", entry.ID, "status", result.status, "reason", result.reason)
 }
 
 func (s *Service) inspect(ctx context.Context, entry models.FileEntry) scanResult {
 	if !s.settings.Enabled() {
-		return scanResult{status: models.FileApproved}
+		return s.inspectWithoutTools(ctx, entry)
 	}
 	result := scanResult{status: models.FileFailed, reason: reasonScannerError}
 	temporaryFile, err := os.CreateTemp("", "lyrarma-scan-*")
@@ -228,6 +251,37 @@ func (s *Service) inspect(ctx context.Context, entry models.FileEntry) scanResul
 	return result
 }
 
+// inspectWithoutTools preserves explicit scanner opt-out while verifying size and SHA-256.
+func (s *Service) inspectWithoutTools(ctx context.Context, entry models.FileEntry) scanResult {
+	result := scanResult{status: models.FileFailed, reason: reasonScannerError}
+	if s.fileStore == nil {
+		return result
+	}
+	body, _, err := s.fileStore.DownloadQuarantineFile(ctx, fileObjectKey(entry.OwnerID, entry.ID))
+	if err != nil {
+		return result
+	}
+	hash := sha256.New()
+	reader := io.TeeReader(io.LimitReader(body, safeReadLimit(entry.Size)), hash)
+	sample := make([]byte, 512)
+	n, err := io.ReadFull(reader, sample)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		body.Close()
+		return result
+	}
+	rest, copyErr := io.Copy(io.Discard, reader)
+	closeErr := body.Close()
+	if copyErr != nil || closeErr != nil || int64(n)+rest != entry.Size {
+		result.reason = reasonInvalidFile
+		return result
+	}
+	result.status = models.FileApproved
+	result.reason = ""
+	result.sha256 = hex.EncodeToString(hash.Sum(nil))
+	result.detectedContentType = http.DetectContentType(sample[:n])
+	return result
+}
+
 func safeReadLimit(size int64) int64 {
 	if size < 0 || size == math.MaxInt64 {
 		return math.MaxInt64
@@ -256,12 +310,18 @@ func (s *Service) inspectPath(ctx context.Context, filePath string, archiveDepth
 	}
 	if strings.HasPrefix(detectedMIME, "image/") {
 		if err := s.validateImage(ctx, filePath); err != nil {
-			return models.FileBlocked, detectedMIME, reasonInvalidMedia, nil
+			if errors.Is(err, errInvalidMedia) {
+				return models.FileBlocked, detectedMIME, reasonInvalidMedia, nil
+			}
+			return models.FileFailed, detectedMIME, reasonScannerError, err
 		}
 	}
 	if strings.HasPrefix(detectedMIME, "audio/") || strings.HasPrefix(detectedMIME, "video/") {
 		if err := s.validateAudioVideo(ctx, filePath); err != nil {
-			return models.FileBlocked, detectedMIME, reasonInvalidMedia, nil
+			if errors.Is(err, errInvalidMedia) {
+				return models.FileBlocked, detectedMIME, reasonInvalidMedia, nil
+			}
+			return models.FileFailed, detectedMIME, reasonScannerError, err
 		}
 	}
 	if strings.HasPrefix(detectedMIME, "video/") && strings.TrimSpace(s.settings.ModerationCommand()) != "" {
@@ -329,7 +389,7 @@ func (s *Service) validateImage(ctx context.Context, filePath string) error {
 		return fmt.Errorf("validate image: %w", err)
 	}
 	if exitCode != 0 {
-		return fmt.Errorf("validate image: utility exited with code %d: %s", exitCode, commandMessage(output))
+		return fmt.Errorf("%w: image utility exited with code %d", errInvalidMedia, exitCode)
 	}
 	dimensions := strings.Fields(string(output))
 	if len(dimensions) != 2 {
@@ -341,147 +401,24 @@ func (s *Service) validateImage(ctx context.Context, filePath string) error {
 		return errors.New("validate image: invalid dimensions")
 	}
 	if width > s.settings.MaxImagePixels()/height {
-		return errors.New("validate image: pixel limit exceeded")
+		return fmt.Errorf("%w: pixel limit exceeded", errInvalidMedia)
 	}
 	return nil
 }
 
 func (s *Service) validateAudioVideo(ctx context.Context, filePath string) error {
-	output, exitCode, err := runCommand(ctx, s.settings.VideoCommand(), "-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name", "-of", "json", filePath)
+	_, exitCode, err := runCommand(ctx, s.settings.VideoCommand(), "-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name", "-of", "json", filePath)
 	if err != nil {
 		return fmt.Errorf("validate media: %w", err)
 	}
 	if exitCode != 0 {
-		return fmt.Errorf("validate media: utility exited with code %d: %s", exitCode, commandMessage(output))
+		return fmt.Errorf("%w: media utility exited with code %d", errInvalidMedia, exitCode)
 	}
 	return nil
 }
 
-func (s *Service) inspectArchive(ctx context.Context, archivePath string, depth int, budget *archiveBudget) (models.FileStatus, string, error) {
-	if depth > s.settings.MaxArchiveDepth() {
-		return models.FileBlocked, reasonArchiveLimits, nil
-	}
-	listing, exitCode, err := runCommand(ctx, s.settings.ArchiveCommand(), "l", "-slt", "--", archivePath)
-	if err != nil {
-		return models.FileFailed, reasonScannerError, fmt.Errorf("list archive: %w", err)
-	}
-	if exitCode != 0 {
-		return models.FileBlocked, reasonInvalidFile, nil
-	}
-	files, unpackedBytes, err := archiveMetrics(listing)
-	if err != nil {
-		return models.FileBlocked, reasonInvalidFile, nil
-	}
-	if budget.files > s.settings.MaxArchiveFiles()-files || budget.bytes > s.settings.MaxArchiveBytes()-unpackedBytes {
-		return models.FileBlocked, reasonArchiveLimits, nil
-	}
-	budget.files += files
-	budget.bytes += unpackedBytes
-	_, exitCode, err = runCommand(ctx, s.settings.ArchiveCommand(), "t", "--", archivePath)
-	if err != nil {
-		return models.FileFailed, reasonScannerError, fmt.Errorf("test archive: %w", err)
-	}
-	if exitCode != 0 {
-		return models.FileBlocked, reasonInvalidFile, nil
-	}
-	extractionDir, err := os.MkdirTemp("", "lyrarma-archive-*")
-	if err != nil {
-		return models.FileFailed, reasonScannerError, fmt.Errorf("create archive directory: %w", err)
-	}
-	defer os.RemoveAll(extractionDir)
-	_, exitCode, err = runCommand(ctx, s.settings.ArchiveCommand(), "x", "-y", "-bd", "-o"+extractionDir, "--", archivePath)
-	if err != nil {
-		return models.FileFailed, reasonScannerError, fmt.Errorf("extract archive: %w", err)
-	}
-	if exitCode != 0 {
-		return models.FileBlocked, reasonInvalidFile, nil
-	}
-	walkErr := filepath.WalkDir(extractionDir, func(extractedPath string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return errArchiveBlocked
-		}
-		status, _, reason, err := s.inspectPath(ctx, extractedPath, depth, budget)
-		if err != nil {
-			return err
-		}
-		if status != models.FileApproved {
-			return archiveOutcomeError{status: status, reason: reason}
-		}
-		return nil
-	})
-	if walkErr == nil {
-		return models.FileApproved, "", nil
-	}
-	var outcome archiveOutcomeError
-	if errors.As(walkErr, &outcome) {
-		return outcome.status, outcome.reason, nil
-	}
-	if errors.Is(walkErr, errArchiveBlocked) {
-		return models.FileBlocked, reasonInvalidFile, nil
-	}
-	return models.FileFailed, reasonScannerError, fmt.Errorf("inspect extracted archive: %w", walkErr)
-}
-
 var errArchiveBlocked = errors.New("archive contains an unsupported entry")
-
-type archiveOutcomeError struct {
-	status models.FileStatus
-	reason string
-}
-
-func (err archiveOutcomeError) Error() string { return "archive entry did not pass inspection" }
-
-func archiveMetrics(output []byte) (int, int64, error) {
-	files := 0
-	var unpackedBytes int64
-	inEntries := false
-	for _, block := range strings.Split(strings.ReplaceAll(string(output), "\r\n", "\n"), "\n\n") {
-		lines := strings.Split(block, "\n")
-		isDirectory := false
-		sizeFound := false
-		var size int64
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "----------" {
-				inEntries = true
-				continue
-			}
-			if !inEntries {
-				continue
-			}
-			if line == "Folder = +" {
-				isDirectory = true
-			}
-			if strings.HasPrefix(line, "Size = ") {
-				rawSize := strings.TrimSpace(strings.TrimPrefix(line, "Size = "))
-				parsed, err := strconv.ParseInt(rawSize, 10, 64)
-				if err != nil || parsed < 0 {
-					return 0, 0, errors.New("invalid archive size")
-				}
-				size, sizeFound = parsed, true
-			}
-		}
-		if !inEntries || isDirectory || !sizeFound {
-			continue
-		}
-		if unpackedBytes > math.MaxInt64-size {
-			return 0, 0, errors.New("archive size overflow")
-		}
-		files++
-		unpackedBytes += size
-	}
-	return files, unpackedBytes, nil
-}
+var errInvalidMedia = errors.New("invalid media content")
 
 func (s *Service) moderateVideo(ctx context.Context, filePath string) (bool, bool, error) {
 	framesDirectory, err := os.MkdirTemp("", "lyrarma-video-*")
@@ -563,9 +500,13 @@ func runCommand(ctx context.Context, commandLine string, arguments ...string) ([
 	}
 	commandArguments := append(append([]string(nil), parts[1:]...), arguments...)
 	command := exec.CommandContext(ctx, parts[0], commandArguments...)
+	configureProcess(command)
 	var output limitedBuffer
 	command.Stdout, command.Stderr = &output, &output
 	err := command.Run()
+	if ctx.Err() != nil {
+		return output.Bytes(), -1, ctx.Err()
+	}
 	if output.truncated {
 		return output.Bytes(), -1, errors.New("utility output exceeds the allowed limit")
 	}

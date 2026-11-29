@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -117,7 +118,8 @@ func NewUserStore(databaseURL, defaultPlan string, configuredPlans []string) (*U
 }
 
 func (s *UserStore) init() error {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	if _, err := s.db.Exec(ctx, createAuthUsersTableSQL); err != nil {
 		return fmt.Errorf("create authentication users table: %w", err)
 	}
@@ -147,11 +149,13 @@ func (s *UserStore) Close() {
 
 // CreateUser stores a new user account
 func (s *UserStore) CreateUser(user models.User) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	if err := s.validateAssignedPlans(user.Plan); err != nil {
 		return err
 	}
 	_, err := s.db.Exec(
-		context.Background(),
+		ctx,
 		insertAuthUserSQL,
 		user.ID,
 		user.Username,
@@ -175,8 +179,15 @@ func (s *UserStore) CreateUser(user models.User) error {
 
 // GetUserByUsername returns authentication data for a username
 func (s *UserStore) GetUserByUsername(username string) (models.User, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return s.GetUserByUsernameContext(ctx, username)
+}
+
+// GetUserByUsernameContext finds credentials within the caller's cancellation scope.
+func (s *UserStore) GetUserByUsernameContext(ctx context.Context, username string) (models.User, error) {
 	var user models.User
-	err := s.db.QueryRow(context.Background(), selectAuthUserSQL, username).
+	err := s.db.QueryRow(ctx, selectAuthUserSQL, username).
 		Scan(&user.ID, &user.Username, &user.Password, &user.Email, &user.Plan)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return models.User{}, ErrUserNotFound
@@ -202,7 +213,9 @@ func (s *UserStore) GetUserPlans(ctx context.Context, id string) ([]string, erro
 
 // DeleteUser removes an account only when its ID, username, and email match
 func (s *UserStore) DeleteUser(user models.User) error {
-	if _, err := s.db.Exec(context.Background(), deleteAuthUserSQL, user.ID, user.Username, user.Email); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := s.db.Exec(ctx, deleteAuthUserSQL, user.ID, user.Username, user.Email); err != nil {
 		return fmt.Errorf("delete authentication user: %w", err)
 	}
 	return nil

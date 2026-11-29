@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -63,50 +62,6 @@ func (s *SQLStore) GetPublicFile(ctx context.Context, fileID string) (models.Fil
 	return entry, nil
 }
 
-// ListFiles returns user files, optionally filtering them by folder
-func (s *SQLStore) ListFiles(ctx context.Context, userID, folderID string) ([]models.FileEntry, error) {
-	folderID = strings.TrimSpace(folderID)
-	if folderID != "" {
-		folderID = models.NormalizeFolderID(folderID)
-	}
-
-	rows, err := s.db.Query(ctx, listOwnedFilesSQL, userID, folderID)
-	if err != nil {
-		return nil, fmt.Errorf("list files: %w", err)
-	}
-	defer rows.Close()
-
-	entries := make([]models.FileEntry, 0)
-	for rows.Next() {
-		entry, scanErr := scanFile(rows)
-		if scanErr != nil {
-			return nil, fmt.Errorf("read file metadata: %w", scanErr)
-		}
-		entries = append(entries, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read file list: %w", err)
-	}
-	return entries, nil
-}
-
-// DeleteFile removes file metadata and returns the deleted record
-func (s *SQLStore) DeleteFile(ctx context.Context, userID, fileID string) (models.FileEntry, error) {
-	entry, err := s.GetFile(ctx, userID, fileID)
-	if err != nil {
-		return models.FileEntry{}, err
-	}
-
-	result, err := s.db.Exec(ctx, deleteOwnedFileSQL, fileID, userID)
-	if err != nil {
-		return models.FileEntry{}, fmt.Errorf("delete file metadata: %w", err)
-	}
-	if result.RowsAffected() == 0 {
-		return models.FileEntry{}, ErrFileNotFound
-	}
-	return entry, nil
-}
-
 // ClaimFileForScan atomically moves the next file into the scanning state
 func (s *SQLStore) ClaimFileForScan(ctx context.Context, staleBefore time.Time) (models.FileEntry, time.Time, bool, error) {
 	var entry models.FileEntry
@@ -146,30 +101,34 @@ func (s *SQLStore) CompleteFileScan(
 	if status != models.FileApproved && status != models.FileBlocked && status != models.FileFailed {
 		return fmt.Errorf("unsupported final file status %q", status)
 	}
-	result, err := s.db.Exec(
-		ctx,
-		completeFileScanSQL,
-		fileID,
-		status,
-		detectedContentType,
-		sha256,
-		reason,
-		scanStartedAt,
-	)
-	if err != nil {
-		return fmt.Errorf("complete file scan: %w", err)
-	}
-	if result.RowsAffected() == 0 {
-		var exists bool
-		if err := s.db.QueryRow(ctx, selectFileExistsSQL, fileID).Scan(&exists); err != nil {
-			return fmt.Errorf("check file scan state: %w", err)
+	return s.WithTransaction(ctx, func(tx pgx.Tx) error {
+		result, err := tx.Exec(ctx, completeFileScanSQL, fileID, status, detectedContentType, sha256, reason, scanStartedAt)
+		if err != nil {
+			return fmt.Errorf("complete file scan: %w", err)
 		}
-		if exists {
-			return ErrFileScanNotPending
+		if result.RowsAffected() == 0 {
+			var exists bool
+			if err := tx.QueryRow(ctx, selectFileExistsSQL, fileID).Scan(&exists); err != nil {
+				return err
+			}
+			if exists {
+				return ErrFileScanNotPending
+			}
+			return ErrFileNotFound
 		}
-		return ErrFileNotFound
-	}
-	return nil
+		buckets := []string{"primary"}
+		if status == models.FileApproved {
+			buckets = []string{"quarantine"}
+		} else if status == models.FileBlocked {
+			buckets = append(buckets, "quarantine")
+		}
+		for _, bucket := range buckets {
+			if _, err := tx.Exec(ctx, `INSERT INTO object_cleanup_jobs(file_id,owner_id,bucket) SELECT id,owner_id,$2 FROM files WHERE id=$1 ON CONFLICT(file_id,bucket) DO UPDATE SET attempts=0,next_attempt_at=NOW()`, fileID, bucket); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // UpdateFilePermission changes whether a file is public

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/flosch/pongo2/v6"
@@ -26,7 +27,7 @@ func (h *Handler) dashboard(c fiber.Ctx) error {
 
 	// Retrieve the file list from the API
 	filesResponse, err := h.callAPI(c, fiber.MethodGet,
-		"/api/files?folder_id="+url.QueryEscape(currentFolderID), nil, "", token)
+		"/api/files?folder_id="+url.QueryEscape(currentFolderID)+"&limit=200&offset="+strconv.Itoa(dashboardOffset(c)), nil, "", token)
 	if err != nil {
 		h.logger.Error("failed to retrieve files", "err", err)
 		return h.renderDashboard(c, nil, nil, currentFolderID, maxUploadSize, storageLimits, h.message(c, "error_files_list"))
@@ -124,6 +125,10 @@ func (h *Handler) renderDashboard(
 	}
 	return h.render(c, "dashboard.html", pongo2.Context{
 		"files":               fileItems,
+		"previous_page":       dashboardPageURL(currentFolderID, max(0, dashboardOffset(c)-200)),
+		"next_page":           dashboardPageURL(currentFolderID, dashboardOffset(c)+200),
+		"has_previous_page":   dashboardOffset(c) > 0,
+		"has_next_page":       len(files) == 200,
 		"folders":             allFolders,
 		"visible_folders":     visibleFolders,
 		"breadcrumbs":         buildBreadcrumbs(folderByID, currentFolderID, h.translate(h.requestLanguage(c), "root_folder")),
@@ -145,7 +150,9 @@ func (h *Handler) upload(c fiber.Ctx) error {
 
 	folderID := models.NormalizeFolderID(c.Query("folder_id"))
 	target := "/api/files/upload?folder_id=" + url.QueryEscape(folderID)
-	response, err := h.callAPI(c, fiber.MethodPost, target, c.Request().BodyStream(), c.Get(fiber.HeaderContentType), token)
+	body, releaseBody := forwardedRequestBody(c.Request())
+	defer releaseBody()
+	response, err := h.callAPI(c, fiber.MethodPost, target, body, c.Get(fiber.HeaderContentType), token)
 	if err != nil {
 		h.logger.Error("file upload failed", "err", err)
 		if isXHR {
@@ -197,7 +204,7 @@ func (h *Handler) upload(c fiber.Ctx) error {
 
 func (h *Handler) fileStatuses(c fiber.Ctx) error {
 	folderID := models.NormalizeFolderID(c.Query("folder_id"))
-	err := h.proxyAPI(c, fiber.MethodGet, "/api/files?folder_id="+url.QueryEscape(folderID), h.token(c))
+	err := h.proxyAPI(c, fiber.MethodGet, "/api/files?folder_id="+url.QueryEscape(folderID)+"&limit=200&offset="+strconv.Itoa(dashboardOffset(c)), h.token(c))
 	c.Set(fiber.HeaderCacheControl, "no-store")
 	return err
 }
@@ -239,6 +246,13 @@ func (h *Handler) deleteFile(c fiber.Ctx) error {
 	response, err := h.callAPI(c, fiber.MethodDelete, "/api/files/"+fileID, nil, "", token)
 	if err != nil || response.status >= fiber.StatusBadRequest {
 		h.logger.Warn("failed to delete file", "file_id", fileID, "status", response.status, "err", err)
+	}
+	if c.XHR() {
+		if err != nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "connect"})
+		}
+		c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
+		return c.Status(response.status).Send(response.body)
 	}
 	return c.Redirect().Status(fiber.StatusFound).To("/dashboard?folder_id=" + url.QueryEscape(folderID))
 }
@@ -417,4 +431,15 @@ func (h *Handler) countWord(lang string, count int, kind string) string {
 
 func requestURL(c fiber.Ctx) string {
 	return c.BaseURL() + path.Clean(c.Path())
+}
+
+func dashboardOffset(c fiber.Ctx) int {
+	value, err := strconv.Atoi(c.Query("offset", "0"))
+	if err != nil || value < 0 || value > 1000000 {
+		return 0
+	}
+	return value
+}
+func dashboardPageURL(folder string, offset int) string {
+	return "/dashboard?folder_id=" + url.QueryEscape(folder) + "&offset=" + strconv.Itoa(offset)
 }

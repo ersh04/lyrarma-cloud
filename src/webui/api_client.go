@@ -18,6 +18,23 @@ type apiResponse struct {
 	body   []byte
 }
 
+func forwardedRequestBody(request *fasthttp.Request) (io.Reader, func()) {
+	if stream := request.BodyStream(); stream != nil {
+		return struct{ io.Reader }{stream}, func() {}
+	}
+
+	reader, writer := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = writer.CloseWithError(request.BodyWriteTo(writer))
+	}()
+	return reader, func() {
+		_ = reader.Close()
+		<-done
+	}
+}
+
 func (h *Handler) callAPI(c fiber.Ctx, method, target string, body io.Reader, contentType, token string) (apiResponse, error) {
 	internal, err := h.internalRequest(c, method, target, body, contentType, token)
 	if err != nil {
